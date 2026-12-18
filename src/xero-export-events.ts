@@ -1,0 +1,156 @@
+// Per-event DRAFT manual journals with UK-pooled costs -> Xero TEST ORG ONLY (same allow list as xero-export).
+// Never posts, updates or deletes. Idempotent: an existing journal whose narration starts with the event's "[SOLX-…]"
+// reference (tx signature, or the manual entry id) is skipped.
+//   node dist/xero-export-events.js [--commit] [--adjust "reason"]
+import fs from "node:fs";
+import { DatabaseSync } from "node:sqlite";
+import { fileURLToPath } from "node:url";
+import { DB_FILE, runPool } from "./pool.js";
+import { checkOrg, getToken, loadEnv, validation, XeroClient } from "./xero/client.js";
+import { type Acct, adjustmentJournal, buildEventJournals, type DemoLine, diffJournal, type DiffRow, type EvJournal, remainingCorrection } from "./xero/event-journals.js";
+
+// The ONLY organisations this tool may write to. Keep it to Xero demo/test organisations.
+export const ALLOW = [{ name: "Demo Company (UK)", demo: true }] as const;
+
+export const ACCOUNTS: Record<Exclude<Acct, "FUNDING">, { name: string; code: string; type: string }> = {
+  SOL_HOLD: { name: "SOL holdings (test)", code: "SOLHT", type: "CURRENT" },
+  USDC_HOLD: { name: "USDC holdings (test)", code: "USDCHT", type: "CURRENT" },
+  GAINLOSS: { name: "Crypto disposals gain/loss (test)", code: "SOLGT", type: "OTHERINCOME" },
+};
+const TRACKING = { name: "SOL wallet", options: ["DCA", "SPOT", "PERPS", "USDC", "CUSTODIAL"] };
+const gbp = (pence: number) => (pence / 100).toFixed(2);
+
+async function main(): Promise<number> {
+  const commit = process.argv.includes("--commit");
+  const ro = new DatabaseSync(DB_FILE, { readOnly: true });
+  const pool = runPool(ro);
+  ro.close();
+  const journals = buildEventJournals(pool.events, pool.rows);
+  console.log(`Mode: ${commit ? "COMMIT (DRAFT journals only)" : "DRY RUN (reads Xero, writes nothing)"}   events ${pool.events.length} -> journals ${journals.length}`);
+  if (pool.warnings.length) for (const w of pool.warnings) console.log(`  warning: ${w}`);
+
+  const env = loadEnv();
+  const xero = new XeroClient();
+  const tk = await getToken(env, { tenantHint: ALLOW[0].name, allowBrowser: false });
+  if (!tk.token) { console.log(`ABORT: no Xero token (${tk.how}: ${tk.error}). Nothing was written.`); return 2; }
+  xero.token = tk.token;
+  const conns = await xero.call("GET", "https://api.xero.com/connections");
+  const names: string[] = Array.isArray(conns.data) ? conns.data.map((c: { tenantName: string }) => c.tenantName) : [];
+  if (conns.status === 200 && names.length === 1) xero.tenantId = conns.data[0].tenantId;
+  const org = xero.tenantId ? (await xero.call("GET", "/Organisation")).data?.Organisations?.[0] : undefined;
+  const refusal = conns.status !== 200 ? `GET /connections HTTP ${conns.status}` : checkOrg(names, org, ALLOW);
+  if (refusal) { console.log(`ABORT before any write: ${refusal}. Nothing was written.`); return 2; }
+  console.log(`Org: ${org.Name} (IsDemoCompany=${org.IsDemoCompany}) - on the allow list`);
+
+  // existing [SOLX-…] journals
+  const existing = new Map<string, string>();
+  for (let page = 1; page < 50; page++) {
+    const r = await xero.call("GET", `/ManualJournals?page=${page}`);
+    if (r.status !== 200) { console.log(`ABORT: GET /ManualJournals HTTP ${r.status}`); return 2; }
+    const mjs: { Narration?: string; ManualJournalID: string; Status: string }[] = r.data.ManualJournals ?? [];
+    for (const m of mjs) { const ref = m.Narration?.match(/^\[SOLX-[^\]]+\]/)?.[0]; if (ref && m.Status !== "DELETED" && m.Status !== "VOIDED") existing.set(ref, m.ManualJournalID); }
+    if (mjs.length < 100) break;
+  }
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const accounts: any[] = (await xero.call("GET", "/Accounts")).data?.Accounts ?? [];
+  const code: Partial<Record<Acct, string>> = {};
+  for (const [k, a] of Object.entries(ACCOUNTS)) { const f = accounts.find((x) => x.Name === a.name && x.Status === "ACTIVE"); if (f) code[k as Acct] = f.Code; }
+  code.FUNDING = accounts.find((a) => /suspense/i.test(a.Name) && a.Status === "ACTIVE")?.Code;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  let cat: any = ((await xero.call("GET", "/TrackingCategories")).data?.TrackingCategories ?? []).find((t: { Name: string }) => t.Name === TRACKING.name);
+  console.log(`Mapping: SOL holdings ${code.SOL_HOLD ?? "MISSING (create SOLHT)"}, USDC holdings ${code.USDC_HOLD ?? "MISSING (create USDCHT)"}, gain/loss ${code.GAINLOSS ?? "MISSING (create SOLGT)"}, personal funds ${code.FUNDING ?? "MISSING"}; tracking "${TRACKING.name}" ${cat ? JSON.stringify(cat.Options.map((o: { Name: string }) => o.Name)) : "MISSING"}`);
+  if (!code.FUNDING) { console.log("ABORT: no suspense account"); return 2; }
+
+  console.log("\ndate        ref                         kind                   wallet     lines  debits £   gain/loss £  state");
+  const todo: EvJournal[] = [];
+  for (const j of journals) {
+    const deb = j.lines.filter((l) => l.pence > 0).reduce((s, l) => s + l.pence, 0);
+    const st = existing.has(j.ref) ? "exists - skip" : "new";
+    console.log(`${j.date}  ${j.ref.padEnd(26)}  ${j.kind.padEnd(21)}  ${j.wallet.padEnd(9)}  ${String(j.lines.length).padStart(5)}  ${gbp(deb).padStart(8)}  ${gbp(-j.gainPence).padStart(11)}  ${st}`);
+    if (!existing.has(j.ref)) todo.push(j);
+  }
+  const tot = (a: Acct) => journals.flatMap((j) => j.lines).filter((l) => l.acct === a).reduce((s, l) => s + l.pence, 0);
+  console.log(`Totals over all journals: SOL holdings ${gbp(tot("SOL_HOLD"))}, USDC holdings ${gbp(tot("USDC_HOLD"))}, gain/loss ${gbp(tot("GAINLOSS"))} (Dr+ = loss), personal funds ${gbp(tot("FUNDING"))}`);
+  for (const pl of pool.pools) console.log(`  pool ${pl.token}: cost £${pl.cost.toFixed(2)} (holdings account should equal this, within line rounding)`);
+  console.log(`To create: ${todo.length}; already in Xero: ${journals.length - todo.length}`);
+
+  // "changed" check: existing journals vs the current build, per account + tracking option
+  const changed: { ref: string; rows: DiffRow[] }[] = [];
+  let remaining = new Map<string, number>();
+  const haveCodes = (["SOL_HOLD", "USDC_HOLD", "GAINLOSS", "FUNDING"] as Acct[]).every((a) => code[a]);
+  if (haveCodes) {
+    const demoLines = async (id: string): Promise<DemoLine[]> => {
+      const mj = (await xero.call("GET", `/ManualJournals/${id}`)).data?.ManualJournals?.[0];
+      return (mj?.JournalLines ?? []).map((l: { AccountCode: string; LineAmount: number; Tracking?: { Option: string }[] }) =>
+        ({ code: l.AccountCode, pence: Math.round(l.LineAmount * 100), option: l.Tracking?.[0]?.Option ?? "" }));
+    };
+    for (const j of journals) {
+      const id = existing.get(j.ref);
+      if (!id) continue;
+      const rows = diffJournal(j, await demoLines(id), code as Record<Acct, string>);
+      if (rows.length) changed.push({ ref: j.ref, rows });
+    }
+    const adjLines: DemoLine[] = [];
+    for (const [ref, id] of existing) if (ref.startsWith("[SOLX-ADJ-")) adjLines.push(...await demoLines(id));
+    remaining = remainingCorrection(changed.flatMap((c) => c.rows), adjLines, code as Record<Acct, string>);
+    for (const c of changed) console.log(`CHANGED ${c.ref}: ${c.rows.map((r) => `${code[r.acct]}/${r.option} Demo ${gbp(r.have)} -> build ${gbp(r.want)}`).join("; ")}`);
+    console.log(`Changed check: ${changed.length} journal(s) differ; net correction still needed: ${remaining.size ? [...remaining].map(([k, v]) => `${k} ${gbp(v)}`).join(", ") : "none (covered)"}`);
+  }
+  if (!commit) { console.log("Dry run only. Re-run with --commit to create DRAFT journals."); return 0; }
+  let skippedExisting = journals.length - todo.length;
+  if (process.argv.includes("--adjust")) {
+    const today = new Date().toLocaleDateString("en-CA", { timeZone: "Europe/London" });
+    const reason = process.argv[process.argv.indexOf("--adjust") + 1] ?? "";
+    const adj = adjustmentJournal(today, remaining, changed.map((c) => c.ref), reason.startsWith("--") || !reason ? "amounts changed after posting" : reason);
+    if (!adj) { console.log("No correction needed."); return 0; }
+    if (existing.has(adj.ref)) { console.log(`ABORT: ${adj.ref} already exists; not creating a second correction today.`); return 1; }
+    skippedExisting = journals.length; todo.length = 0; todo.push(adj);
+    console.log(`Correction: ${adj.ref} ${adj.lines.map((l) => `${code[l.acct]}/${l.option} ${gbp(l.pence)}`).join(", ")}`);
+  }
+
+  for (const k of ["SOL_HOLD", "USDC_HOLD", "GAINLOSS"] as const) {
+    if (code[k]) continue;
+    const a = ACCOUNTS[k];
+    let c = a.code;
+    for (let n = 2; accounts.some((x) => x.Code === c); n++) c = `${a.code}${n}`;
+    const r = await xero.call("PUT", "/Accounts", { json: { Code: c, Name: a.name, Type: a.type, TaxType: "NONE", Description: "SOL ledger UK pooling test" } });
+    if (r.status !== 200) { console.log(`ABORT: create account ${a.name}: ${validation(r.data)}`); return 1; }
+    code[k] = c; console.log(`created account ${c} "${a.name}"`);
+  }
+  if (!cat) {
+    const r = await xero.call("PUT", "/TrackingCategories", { json: { Name: TRACKING.name } });
+    cat = r.data?.TrackingCategories?.[0];
+    if (!cat) { console.log(`ABORT: tracking category: ${validation(r.data)}`); return 1; }
+    cat.Options = cat.Options ?? [];
+  }
+  for (const opt of TRACKING.options) {
+    if (cat.Options.some((x: { Name: string }) => x.Name === opt)) continue;
+    const r = await xero.call("PUT", `/TrackingCategories/${cat.TrackingCategoryID}/Options`, { json: { Name: opt } });
+    if (r.status !== 200) { console.log(`ABORT: tracking option ${opt}: ${validation(r.data)}`); return 1; }
+    console.log(`created tracking option "${opt}"`);
+  }
+  let created = 0, verified = 0, failed = 0;
+  const pen = (x: number) => Math.round(x * 100);
+  for (const j of todo) {
+    const r = await xero.call("PUT", "/ManualJournals", { json: { ManualJournals: [{
+      Narration: j.narration, Status: "DRAFT", Date: j.date, LineAmountTypes: "NoTax", ShowOnCashBasisReports: false,
+      JournalLines: j.lines.map((l) => ({ LineAmount: l.pence / 100, AccountCode: code[l.acct], Description: l.description, Tracking: [{ Name: TRACKING.name, Option: l.option }] })),
+    }] } });
+    const id: string | undefined = r.data?.ManualJournals?.[0]?.ManualJournalID;
+    if (r.status !== 200 || !id) { failed++; console.log(`FAIL ${j.ref}: HTTP ${r.status} ${validation(r.data)}`); continue; }
+    created++;
+    const back = (await xero.call("GET", `/ManualJournals/${id}`)).data?.ManualJournals?.[0];
+    const bl: { LineAmount: number; AccountCode: string }[] = back?.JournalLines ?? [];
+    const ok = back?.Status === "DRAFT" && bl.length === j.lines.length &&
+      j.lines.every((l) => bl.filter((b) => b.AccountCode === code[l.acct]).reduce((s, b) => s + pen(b.LineAmount), 0) ===
+        j.lines.filter((x) => x.acct === l.acct).reduce((s, x) => s + x.pence, 0));
+    if (ok) verified++;
+    console.log(`${ok ? "OK  " : "DIFF"} ${j.date} ${j.ref} -> ${id} DRAFT, ${bl.length} lines`);
+  }
+  console.log(`Done: ${created} created (${verified} read back to the penny), ${failed} failed, ${skippedExisting} skipped as existing.`);
+  return failed || verified !== created ? 1 : 0;
+}
+
+if (process.argv[1] && fs.realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  main().then((c) => process.exit(c), (e) => { console.error(`fatal: ${(e as Error).message}`); process.exit(2); });
+}

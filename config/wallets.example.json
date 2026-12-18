@@ -1,0 +1,6 @@
+{
+  "_comment": "Copy to config/wallets.json. Each lower-case key is one of your wallets; its upper-cased key is the label (e.g. SPOT). owners: personal | business:<entity>. Never mix personal and business wallets. These addresses are made up.",
+  "spot": "FakeSpotWa11et1111111111111111111111111111",
+  "perps": "FakePerpsWa11et111111111111111111111111111",
+  "owners": { "spot": "personal", "perps": "personal" }
+}

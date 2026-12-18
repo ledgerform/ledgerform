@@ -1,0 +1,6 @@
+{
+  "_comment": "Copy to config/counterparties.json. exchanges: addresses an exchange sends withdrawals from (label them from your exchange's own withdrawal records). jupiterRecurringSigners: Jupiter Recurring co-signer addresses seen on your DCA deposits. These addresses are made up.",
+  "exchanges": { "FakeExchangeHotWa11et11111111111111111111": { "label": "Example Exchange", "confirmed": false } },
+  "jupiterRecurringSigners": [],
+  "dustMaxLamports": 10000
+}

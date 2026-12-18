@@ -1,0 +1,18 @@
+{
+  "name": "ledgerform",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Solana wallet ledger with GBP valuation, UK CGT pooling and Xero DRAFT journal export (demo organisations only).",
+  "license": "Apache-2.0",
+  "type": "module",
+  "scripts": {
+    "build": "tsc",
+    "test": "tsc && node --disable-warning=ExperimentalWarning --test dist/*.test.js",
+    "ledger": "node --disable-warning=ExperimentalWarning dist/ledger.js",
+    "pool": "node --disable-warning=ExperimentalWarning dist/pool.js",
+    "xero:login": "node --disable-warning=ExperimentalWarning dist/xero-login.js",
+    "xero:export": "node --disable-warning=ExperimentalWarning dist/xero-export-events.js"
+  },
+  "engines": { "node": ">=22.5" },
+  "devDependencies": { "@types/node": "^22.0.0", "typescript": "^5.6.0" }
+}

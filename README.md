@@ -1,0 +1,109 @@
+# Ledgerform
+
+Ledgerform, a trading name of JonAdamLabs Ltd.
+
+Turns the public on-chain history of your Solana wallets into a GBP ledger, applies UK capital gains matching
+rules for individuals, and exports the result to Xero as **draft** manual journals, one per event, in a Xero
+**demo** organisation.
+
+> Not tax advice. The pooling engine implements the UK matching rules for individuals as described in
+> HMRC's Cryptoassets Manual (CRYPTO22200 onwards), but some treatments (perpetual futures collateral, network
+> fees paid in tokens, rewards) are working assumptions. Have an adviser review them before relying on the output.
+
+## Pipeline
+
+```
+Solana (public RPC, read-only)
+  -> ingest: transactions for your configured wallets          src/ledger/solana.ts, extract.ts
+  -> classify: transfers, exchange deposits, swaps, DCA,        src/ledger/classify.ts
+     Jupiter Perps (open / close / TP-SL / limit / cancel), dust, fees
+  -> value in GBP: Coinbase 1-minute candles                    src/ledger/prices.ts
+  -> reconcile: ledger balances == on-chain balances, exactly    src/ledger.ts
+  -> CGT events: acquisitions and disposals per token            src/pool/events.ts
+  -> matching: same-day, then 30-day, then Section 104 pool      src/pool/cgt.ts
+  -> one DRAFT manual journal per event                          src/xero/event-journals.ts
+  -> Xero demo organisation only                                 src/xero-export-events.ts
+```
+
+## Safety properties
+
+- **Read-only on chain.** Public addresses and a public RPC only. No private keys, no signing.
+- **Drafts only.** Journals are created with status `DRAFT`; nothing is ever posted, edited or deleted.
+- **Demo organisations only.** The exporter refuses to write unless exactly one organisation is connected, it is
+  on the allow list in `src/xero-export-events.ts`, and Xero reports it as a demo company (`IsDemoCompany`).
+- **Idempotent.** Each journal's narration starts with a reference built from the transaction signature (or the
+  manual entry id); existing references are skipped, so re-runs and a reset demo company are safe.
+- **Changed check.** A dry run compares every journal already in Xero with the current build and reports
+  differences. `--commit --adjust "reason"` adds one dated correcting draft instead of editing anything.
+- **Personal and business wallets are never mixed.** Each wallet has an owner (`personal` or
+  `business:<entity>`); the pooling and export here are for personal wallets.
+- **Your secrets stay outside the repo.** Xero credentials and tokens live in `~/.ledgerform/` (mode 600).
+
+## Quick start (against Xero's Demo Company)
+
+Requires Node.js 22.5+ (uses the built-in `node:sqlite`).
+
+```sh
+npm install
+npm test
+
+cp config/wallets.example.json config/wallets.json             # put your own public addresses here
+cp config/counterparties.example.json config/counterparties.json
+npm run build && npm run ledger                                # sync, classify, value, reconcile
+npm run pool                                                   # CGT report in data/reports/
+```
+
+Xero:
+
+1. In Xero, open the Demo Company (UK) (My Xero, then Try the Demo Company).
+2. Create your own app at developer.xero.com (auth code with PKCE, redirect `http://localhost:5051/callback`).
+3. Create `~/.ledgerform/xero.env` with mode 600 containing `XERO_CLIENT_ID=<your app's client id>`.
+4. `npm run xero:login` and tick **only** the Demo Company on the consent screen.
+5. `npm run xero:export` (dry run: shows the journals it would create and any changed ones).
+6. `npm run xero:export -- --commit` creates the draft journals.
+
+## Accounting treatment (v1)
+
+| Event | Journal (one per event) |
+|---|---|
+| Purchase from your own money (manual entry) | Dr token holdings at cost, Cr suspense (funds introduced) |
+| Swap (a disposal) | Dr token received at market value, Cr token given at pooled cost, gain/loss balances |
+| Perps close | Cr SOL collateral at pooled cost, Dr tokens received at market value, gain/loss balances |
+| Network / exchange fee paid in tokens | small disposal at market value; cost booked to gain/loss |
+| Transfers between own wallets, exchange deposits, collateral posted, TP/SL rents, limit place/cancel, DCA escrow | no journal (not disposals) |
+
+Holdings are carried at pooled cost per token, so the holdings accounts equal the Section 104 pool cost
+(within line rounding).
+
+## Configuration
+
+- `config/wallets.json`: each lower-case key is a wallet (its upper-cased key is the label used for tracking);
+  `owners` maps label to `personal` or `business:<entity>`.
+- `config/counterparties.json`: exchange withdrawal addresses (label them from the exchange's own records) and
+  Jupiter Recurring co-signers.
+- Manual entries (off-chain purchases, exchange fees, rewards): `npm run ledger -- --add-manual entries.json`.
+
+## Tests
+
+`npm test` builds and runs the whole suite on synthetic data (made-up addresses, signatures and amounts). No
+network access or Xero connection is needed. Covered:
+
+- ingestion and classification of each transaction type;
+- each matching rule: same-day priority, 30-day incl. the day-31 boundary, Section 104 average;
+- the perps collateral and escrow rules;
+- journal balancing and the demo-only guard;
+- the changed check and corrections.
+
+## Limits
+
+- Solana only; SOL, wSOL and USDC pooled. Jupiter Perps and Jupiter Recurring patterns are recognised;
+  other protocols show up as `unknown` for review.
+- Jupiter Recurring (DCA) fills that stay inside the order account are not visible until they reach the wallet.
+- Perps collateral is treated as disposed at close for what comes back; network fees are small disposals and an
+  incidental cost of the swap or close they belong to. Both need adviser confirmation.
+- GBP prices come from Coinbase 1-minute candles; gaps longer than 10 minutes are reported, not guessed.
+- UK rules for individuals only. Companies use different rules.
+
+## Licence
+
+Apache License 2.0. Copyright 2026 JonAdamLabs Ltd. See `LICENSE` and `NOTICE`.

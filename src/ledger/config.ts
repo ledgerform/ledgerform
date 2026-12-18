@@ -1,0 +1,59 @@
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+export const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
+export const DATA_DIR = path.join(ROOT, "data");
+export const DB_FILE = path.join(DATA_DIR, "ledger.db");
+
+export const PROGRAMS = {
+  system: "11111111111111111111111111111111",
+  computeBudget: "ComputeBudget111111111111111111111111111111",
+  ata: "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL",
+  token: "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
+  token2022: "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
+  jupiterAggregator: "JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4",
+  jupiterPerps: "PERPHjGBqRHArX4DySjwM6UJHiR3sWAatqfdBS2qQJu",
+} as const;
+
+export const NATIVE_SOL = "SOL"; // pseudo-mint for native lamports
+export const MINTS: Record<string, { symbol: string; decimals: number }> = {
+  [NATIVE_SOL]: { symbol: "SOL", decimals: 9 },
+  So11111111111111111111111111111111111111112: { symbol: "wSOL", decimals: 9 },
+  EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v: { symbol: "USDC", decimals: 6 },
+  Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB: { symbol: "USDT", decimals: 6 },
+};
+export const USDC_MINT = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
+export const WSOL_MINT = "So11111111111111111111111111111111111111112";
+
+/** config/wallets.json: each lower-case key is one of the owner's wallets, labelled with the upper-cased key
+ *  (e.g. "spot" -> "SPOT"). "owners" maps lower-case label -> "personal" | "business:<entity>". Keys starting "_" are comments. */
+export interface Wallets { [key: string]: unknown }
+export interface Counterparties {
+  exchanges: Record<string, { label: string; confirmed: boolean }>;
+  jupiterRecurringSigners: string[];
+  dustMaxLamports: number;
+}
+
+export function loadWallets(): Wallets {
+  return JSON.parse(fs.readFileSync(path.join(ROOT, "config", "wallets.json"), "utf8")) as Wallets;
+}
+
+export function loadCounterparties(): Counterparties {
+  const c = JSON.parse(fs.readFileSync(path.join(ROOT, "config", "counterparties.json"), "utf8")) as Counterparties;
+  return { exchanges: c.exchanges ?? {}, jupiterRecurringSigners: c.jupiterRecurringSigners ?? [], dustMaxLamports: c.dustMaxLamports ?? 10_000 };
+}
+
+/** address -> label (upper-cased config key). */
+export function ownWallets(w: Wallets): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(w)) {
+    if (k === "owners" || k.startsWith("_")) continue;
+    if (typeof v !== "string" || !/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(v)) throw new Error(`config/wallets.json: "${k}" is not a Solana address`);
+    if (!/^[a-z]+$/.test(k)) throw new Error(`config/wallets.json: wallet key "${k}" must be lower-case letters (it becomes the label)`);
+    if (out[v]) throw new Error(`config/wallets.json: address for "${k}" is already listed as ${out[v]}`);
+    out[v] = k.toUpperCase();
+  }
+  if (!Object.keys(out).length) throw new Error("config/wallets.json: no wallets configured");
+  return out;
+}
