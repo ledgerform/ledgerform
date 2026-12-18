@@ -1,6 +1,6 @@
 # Ledgerform
 
-Ledgerform, a trading name of JonAdamLabs Ltd.
+Ledgerform is a trading name of JonAdamLabs Ltd, a company registered in England and Wales (company number 17643901).
 
 Turns the public on-chain history of your Solana wallets into a GBP ledger, applies UK capital gains matching
 rules for individuals, and exports the result to Xero as **draft** manual journals, one per event, in a Xero
