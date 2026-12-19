@@ -6,7 +6,7 @@ import type { Extracted } from "./extract.js";
 export type TxType =
   | "deposit_from_exchange" | "withdraw_to_exchange" | "internal_transfer" | "swap"
   | "perps_open" | "perps_close" | "perps_collateral" | "perps_tpsl" | "perps_limit_place" | "perps_request_cancel"
-  | "dca_deposit" | "dca_fill" | "dca_withdraw"
+  | "dca_deposit" | "dca_fill" | "dca_withdraw" | "escrow_fund" | "escrow_return"
   | "fee_only" | "dust_spam" | "unknown";
 
 export interface Context {
@@ -15,6 +15,8 @@ export interface Context {
   recurringSigners: string[];
   dustMaxLamports: number;
   dcaOrders: Map<string, { wallet: string; inputMint: string }>; // order account -> owner wallet, input mint
+  /** Synced escrow sub-accounts (DCA order escrows): escrow address -> owning wallet and input mint. */
+  escrows?: Record<string, { parent: string; inputMint: string }>;
 }
 
 export interface Classification {
@@ -43,6 +45,23 @@ export function classify(x: Extracted, ctx: Context): Classification {
   // 1. Failed: only the fee moved.
   if (x.status === "failed") return res("fee_only", "status=failed (fee only)", progs, { notes: "failed transaction" });
 
+  // 1b. A synced escrow sub-account (e.g. a DCA order's escrow), seen from the escrow's side.
+  const esc = ctx.escrows?.[w];
+  if (esc) {
+    const isOwn = (a: string) => a === esc.parent || a in ctx.own;
+    const tokenOut = x.movements.filter((m) => m.mint !== NATIVE_SOL && m.delta < 0n);
+    const tokenIn = x.movements.filter((m) => m.mint !== NATIVE_SOL && m.delta > 0n);
+    const toOwn = outs.filter((t) => isOwn(t.to)), fromOwn = ins.filter((t) => isOwn(t.from));
+    const outputToParent = x.transfers.some((t) => t.to === esc.parent && t.mint !== esc.inputMint && !(t.from in (ctx.escrows ?? {})));
+    if (tokenOut.length && !toOwn.length && (tokenIn.length || outputToParent))
+      return res("dca_fill", `escrow ${short(w)}: input swapped${outputToParent ? ", output to wallet" : ", output kept in escrow"}`, progs,
+        { counterpartyLabel: "Jupiter Recurring fill" });
+    if (toOwn.length) return res("escrow_return", `escrow ${short(w)} → own wallet ${ctx.own[toOwn[0]!.to] ?? short(toOwn[0]!.to)}`, progs, { counterparty: toOwn[0]!.to });
+    if (fromOwn.length) return res("escrow_fund", `own wallet ${ctx.own[fromOwn[0]!.from] ?? short(fromOwn[0]!.from)} → escrow ${short(w)}`, progs, { counterparty: fromOwn[0]!.from });
+    if (!x.movements.length) return res("fee_only", `escrow ${short(w)}: no balance change`, progs);
+    return res("unknown", `escrow ${short(w)}: pattern not recognised`, progs, { notes: "review: escrow transaction" });
+  }
+
   // 2. Jupiter Perps program, sub-typed by its instruction names in the logs.
   if (x.programs.includes(PROGRAMS.jupiterPerps)) {
     const n = x.instructionNames.join(",");
@@ -67,6 +86,10 @@ export function classify(x: Extracted, ctx: Context): Classification {
   const orderOut = outs.find((t) => ctx.dcaOrders.has(t.to));
   if (recSigner || orderIn || orderOut) {
     const used = recSigner ? [recSigner] : [];
+    // value coming back from a SYNCED escrow is an own-account transfer: the fill itself is recorded on the escrow
+    if (orderIn && ctx.escrows?.[orderIn.from])
+      return res("dca_withdraw", `from synced DCA escrow ${short(orderIn.from)} (transfer, not a disposal)`, used,
+        { counterparty: orderIn.from, counterpartyLabel: "Jupiter Recurring order" });
     if (orderIn) {
       const order = ctx.dcaOrders.get(orderIn.from)!;
       const backToInput = orderIn.mint === order.inputMint;
@@ -78,6 +101,9 @@ export function classify(x: Extracted, ctx: Context): Classification {
       return res("dca_deposit", `Jupiter Recurring co-signer ${recSigner ? short(recSigner) : "-"}; ${short(w)} → order ${short(dep.to)}`, used,
         { counterparty: dep.to, counterpartyLabel: "Jupiter Recurring order", learnedOrder: { account: dep.to, inputMint: dep.mint } });
     }
+    // output delivered straight to the wallet during a fill of a SYNCED escrow: part of that fill, recorded there
+    if (x.transfers.some((t) => ctx.escrows?.[t.from] || ctx.escrows?.[t.to]))
+      return res("dca_withdraw", "output of a synced DCA escrow fill (recorded on the escrow)", used, { counterpartyLabel: "Jupiter Recurring order" });
     const gotSol = solNet > 0n || net(WSOL_MINT) > 0n;
     if (!x.walletSigned && gotSol) return res("dca_fill", `Jupiter Recurring co-signer ${short(recSigner ?? "")}, SOL received`, used, { counterpartyLabel: "Jupiter Recurring" });
     return res("unknown", "Jupiter Recurring signer present, pattern not mapped", used, { notes: "review: recurring pattern" });

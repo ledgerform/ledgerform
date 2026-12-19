@@ -21,10 +21,29 @@ const wallets = loadWallets() as ReturnType<typeof loadWallets> & { owners?: Rec
 const own = ownWallets(wallets);
 const cp = loadCounterparties();
 const ledger = new Ledger(DB_FILE);
-for (const [addr, label] of Object.entries(own)) ledger.upsertWallet(addr, label, wallets.owners?.[label.toLowerCase()] ?? "personal");
+const ownerOf = (label: string) => wallets.owners?.[label.toLowerCase()] ?? "personal";
+for (const [addr, label] of Object.entries(own)) ledger.upsertWallet(addr, label, ownerOf(label));
+
+// DCA order escrows learned from deposits become sub-accounts of their wallet: synced, reconciled, classified.
+const escrows: Record<string, { parent: string; inputMint: string }> = {};
+function addEscrows(): number {
+  let added = 0;
+  for (const [order, o] of ledger.dcaOrders()) {
+    if (escrows[order] || !own[o.wallet]) continue;
+    const parentLabel = own[o.wallet]!;
+    const n = Object.values(escrows).filter((e) => e.parent === o.wallet).length + 1;
+    const label = `${parentLabel}-ESC${n}`;
+    escrows[order] = { parent: o.wallet, inputMint: o.inputMint };
+    own[order] = label;
+    ledger.upsertWallet(order, label, ownerOf(parentLabel), o.wallet);
+    added++;
+  }
+  return added;
+}
+addEscrows();
 
 function context(): Context {
-  return { own, exchanges: cp.exchanges, recurringSigners: cp.jupiterRecurringSigners, dustMaxLamports: cp.dustMaxLamports, dcaOrders: ledger.dcaOrders() };
+  return { own, exchanges: cp.exchanges, recurringSigners: cp.jupiterRecurringSigners, dustMaxLamports: cp.dustMaxLamports, dcaOrders: ledger.dcaOrders(), escrows };
 }
 
 async function sync(): Promise<{ sig: string; wallet: string }[]> {
@@ -169,6 +188,8 @@ async function main(): Promise<number> {
   const runId = Number(ledger.db.prepare("INSERT INTO runs (started_at) VALUES (?)").run(now.toISOString()).lastInsertRowid);
   if (has("--reclassify")) log(`reclassified ${reclassify()} stored transaction rows`);
   let newTxs = await sync();
+  // a deposit seen in this run may have revealed a new order escrow: sync its history too (bounded)
+  for (let pass = 0; pass < 3 && addEscrows() > 0; pass++) { log("new DCA escrow(s) found; syncing them"); newTxs = [...newTxs, ...await sync()]; }
   const val = await value();
   let rec = await reconcile();
   if (!rec.every((r) => r.pass)) {

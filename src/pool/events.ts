@@ -11,6 +11,9 @@
 //    received in the close, less the wallet's fee; the tokens received are acquired at market value.
 //  - network fee paid by the wallet: disposal of that SOL at market value (spending crypto).
 //  - transfers between own wallets / exchange deposits and withdrawals: not disposals.
+//  - DCA order escrows are synced as sub-accounts: each fill INSIDE the escrow is a dated disposal of the input and
+//    acquisition of the output (output kept in the escrow, or delivered to the wallet in the same transaction);
+//    funding the escrow and withdrawing from it are own-account transfers (no event, nothing counted twice).
 //  - manual acquisition (exchange or other off-chain purchase): acquisition at its recorded GBP cost. Manual "other" negative amounts
 //    (exchange withdrawal fees paid in the token): disposal at market value.
 import type { Acq, Disp, Token } from "./cgt.js";
@@ -18,6 +21,8 @@ import type { Acq, Disp, Token } from "./cgt.js";
 export interface TxRow {
   signature: string; wallet: string; label: string; type: string; blockTime: number; feeLamports: number; walletPaidFee: boolean;
   legs: { symbol: string; deltaRaw: bigint; gbp: number | null }[];
+  /** Set for rows of an escrow sub-account (e.g. a DCA order escrow): the owning wallet's address. */
+  escrowOf?: string;
 }
 export interface ManualRow { id: string; kind: string; ts: number; asset: string; amount: string; costGbp: number | null; location: string }
 export interface Event {
@@ -56,6 +61,14 @@ export function buildEvents(txs: TxRow[], manual: ManualRow[], priceAt: PriceAt)
     }
     return priceAt(t, ts);
   };
+
+  const escBySig = new Map<string, TxRow[]>();
+  for (const t of txs) if (t.escrowOf) (escBySig.get(t.signature) ?? escBySig.set(t.signature, []).get(t.signature)!).push(t);
+  const parentBySig = new Map<string, TxRow[]>();
+  for (const t of txs) if (!t.escrowOf) (parentBySig.get(t.signature) ?? parentBySig.set(t.signature, []).get(t.signature)!).push(t);
+  const escDelta = (sig: string) => { const m = new Map<Token, number>();
+    for (const r of escBySig.get(sig) ?? []) for (const l of r.legs) { const t = tokenOf(l.symbol); if (t) m.set(t, (m.get(t) ?? 0) + Number(l.deltaRaw)); }
+    return m; };
 
   type Item = { ts: number; tx?: TxRow; m?: ManualRow };
   const items: Item[] = [...txs.map((tx) => ({ ts: tx.blockTime, tx })), ...manual.map((m) => ({ ts: m.ts, m }))].sort((a, b) => a.ts - b.ts);
@@ -115,6 +128,30 @@ export function buildEvents(txs: TxRow[], manual: ManualRow[], priceAt: PriceAt)
     const addAcqs = (rs: { t: Token; raw: number; gbp: number }[]) =>
       rs.forEach((r, i) => ev.acqs.push({ id: `${ev.id}:a${i}`, eventId: ev.id, token: r.t, ts: tx.blockTime, date: ev.date, qty: r.raw, cost: r.gbp }));
 
+    if (tx.type === "dca_fill" && tx.escrowOf) {
+      // fill inside a synced escrow: input given up by the escrow; output into the escrow and/or the owning wallet
+      const recv = new Map<Token, number>();
+      for (const [t, raw] of delta) if (raw > 0) recv.set(t, (recv.get(t) ?? 0) + raw);
+      const allLegs = [...tx.legs];
+      for (const pr of parentBySig.get(tx.signature) ?? []) if (pr.wallet === tx.escrowOf) {
+        for (const l of pr.legs) { const t = tokenOf(l.symbol); if (t && l.deltaRaw > 0n) { recv.set(t, (recv.get(t) ?? 0) + Number(l.deltaRaw)); allLegs.push(l); } }
+      }
+      const rec: { t: Token; raw: number; gbp: number }[] = [];
+      for (const [t, raw] of recv) {
+        const p = unitPrice(t, tx.blockTime, allLegs);
+        if (!p) { errors.push(`${tx.signature.slice(0, 8)}: no ${t} price for an escrow fill`); continue; }
+        rec.push({ t, raw, gbp: units(t, raw) * p.gbp });
+      }
+      const given = [...delta].filter(([, raw]) => raw < 0).map(([t, raw]) => ({ t, raw: -raw, mv: (unitPrice(t, tx.blockTime, allLegs)?.gbp ?? 0) * units(t, -raw) }));
+      if (!given.length || !rec.length) errors.push(`${tx.signature.slice(0, 8)} ${tx.label}: escrow fill without both an input and an output`);
+      const totalRec = rec.reduce((s2, r) => s2 + r.gbp, 0), totalMv = given.reduce((s2, g) => s2 + g.mv, 0) || 1;
+      given.forEach((g, k) => ev.disps.push({ id: `${ev.id}:d${k}`, eventId: ev.id, token: g.t, ts: tx.blockTime, date: ev.date, qty: g.raw, proceeds: totalRec * (g.mv / totalMv) }));
+      addAcqs(rec);
+      ev.note = `escrow fill: gave ${given.map((g) => `${units(g.t, g.raw)} ${g.t}`).join(" + ")}, received ${rec.map((r) => `${units(r.t, r.raw)} ${r.t}`).join(" + ")}`;
+      events.push(ev);
+      continue;
+    }
+
     switch (tx.type) {
       case "swap": case "dca_fill": {
         const rec = received();
@@ -142,7 +179,11 @@ export function buildEvents(txs: TxRow[], manual: ManualRow[], priceAt: PriceAt)
       case "perps_tpsl": case "perps_limit_place": case "dca_deposit": {
         const sol = delta.get("SOL") ?? 0;
         if (tx.type !== "dca_deposit") requests.set(tx.wallet, (requests.get(tx.wallet) ?? 0) - sol);
-        else for (const [t, raw] of delta) if (raw < 0) bump(dcaEscrow, t, -raw);
+        else {
+          // what left the wallet minus what the synced escrow sub-account received = held in escrow-owned accounts (rent)
+          const e = escDelta(tx.signature);
+          for (const t of new Set<Token>([...delta.keys(), ...e.keys()])) bump(dcaEscrow, t, -(delta.get(t) ?? 0) - (e.get(t) ?? 0));
+        }
         ev.note = `escrow/rent ${tx.type} (not a disposal)`;
         break;
       }
@@ -192,8 +233,22 @@ export function buildEvents(txs: TxRow[], manual: ManualRow[], priceAt: PriceAt)
         ev.note = `position closed: collateral ${posted.map(([t, q]) => `${units(t, q)} ${t}`).join(" + ") || "none"}; received ${rec.map((r) => `${units(r.t, r.raw)} ${r.t}`).join(" + ") || "nothing"}`;
         break;
       }
+      case "escrow_fund": case "escrow_return":
+        ev.note = `${tx.type} (own-account transfer, not a disposal)`;
+        break;
+      case "dca_withdraw": {
+        const e = escBySig.get(tx.signature) ?? [];
+        if (e.some((r) => r.type === "dca_fill")) { ev.note = "output of an escrow fill (recorded on the escrow)"; break; }
+        if (e.length) {   // withdrawal / cancel / close from a synced escrow: rent coming back leaves the escrow bucket
+          const ed = escDelta(tx.signature);
+          for (const t of new Set<Token>([...delta.keys(), ...ed.keys()])) bump(dcaEscrow, t, -(delta.get(t) ?? 0) - (ed.get(t) ?? 0));
+        }
+        ev.note = "dca_withdraw (own-account transfer, not a disposal)";
+        break;
+      }
       case "unknown":
-        warnings.push(`${tx.signature.slice(0, 8)} ${tx.label}: unknown transaction, not pooled`);
+        if (tx.escrowOf) errors.push(`${tx.signature.slice(0, 8)} ${tx.label}: unrecognised escrow transaction (not a fill, funding or withdrawal)`);
+        else warnings.push(`${tx.signature.slice(0, 8)} ${tx.label}: unknown transaction, not pooled`);
         break;
       default:
         ev.note = `${tx.type} (not a disposal)`;

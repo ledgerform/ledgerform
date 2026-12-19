@@ -51,11 +51,13 @@ export class Ledger {
     this.db = new DatabaseSync(file);
     this.db.exec("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;");
     this.db.exec(SCHEMA);
+    // escrow sub-accounts (e.g. a DCA order's escrow) carry the address of the wallet they belong to
+    try { this.db.exec("ALTER TABLE wallets ADD COLUMN parent TEXT"); } catch { /* column exists */ }
   }
 
-  upsertWallet(address: string, label: string, owner: string) {
-    this.db.prepare(`INSERT INTO wallets (address, label, owner, added_at) VALUES (?, ?, ?, ?)
-      ON CONFLICT(address) DO UPDATE SET label = excluded.label, owner = excluded.owner`).run(address, label, owner, new Date().toISOString());
+  upsertWallet(address: string, label: string, owner: string, parent: string | null = null) {
+    this.db.prepare(`INSERT INTO wallets (address, label, owner, added_at, parent) VALUES (?, ?, ?, ?, ?)
+      ON CONFLICT(address) DO UPDATE SET label = excluded.label, owner = excluded.owner, parent = excluded.parent`).run(address, label, owner, new Date().toISOString(), parent);
   }
 
   hasTx(signature: string, wallet: string): boolean {

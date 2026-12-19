@@ -70,7 +70,8 @@ Xero:
 | Swap (a disposal) | Dr token received at market value, Cr token given at pooled cost, gain/loss balances |
 | Perps close | Cr SOL collateral at pooled cost, Dr tokens received at market value, gain/loss balances |
 | Network / exchange fee paid in tokens | small disposal at market value; cost booked to gain/loss |
-| Transfers between own wallets, exchange deposits, collateral posted, TP/SL rents, limit place/cancel, DCA escrow | no journal (not disposals) |
+| DCA order fill (inside the order's escrow) | like a swap: Dr output token at value, Cr input token at pooled cost, gain/loss balances |
+| Transfers between own wallets, exchange deposits, collateral posted, TP/SL rents, limit place/cancel, DCA escrow funding/withdrawal | no journal (not disposals) |
 
 Holdings are carried at pooled cost per token, so the holdings accounts equal the Section 104 pool cost
 (within line rounding).
@@ -107,7 +108,10 @@ network access or Xero connection is needed. Covered:
 
 - Solana only; SOL, wSOL and USDC pooled. Jupiter Perps and Jupiter Recurring patterns are recognised;
   other protocols show up as `unknown` for review.
-- Jupiter Recurring (DCA) fills that stay inside the order account are not visible until they reach the wallet.
+- Jupiter Recurring (DCA) orders: the order's escrow is synced as a sub-account of its wallet, so each fill is a dated
+  disposal of the input and acquisition of the output; funding, withdrawals and cancels are own-account transfers.
+  Order terms (cycles, frequency, price range) are off-chain and are not read; an escrow transaction that is not a
+  fill, funding or withdrawal is reported as an error.
 - Perps collateral (any pooled token) is treated as disposed at close for what comes back; network fees are small
   disposals and an incidental cost of the swap or close they belong to. Both need adviser confirmation.
 - Partial closes are not yet disposed of in proportion: the first close disposes of all collateral and a later close

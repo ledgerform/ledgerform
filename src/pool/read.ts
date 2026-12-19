@@ -4,9 +4,13 @@ import type { Token } from "./cgt.js";
 import type { ManualRow, PriceAt, TxRow } from "./events.js";
 
 export function readTxs(db: DatabaseSync): TxRow[] {
+  // wallets.parent (escrow sub-accounts) is added by the ledger run; a database not yet migrated simply has no escrows
+  const hasParent = (db.prepare("PRAGMA table_info(wallets)").all() as { name: string }[]).some((c) => c.name === "parent");
+  const parentCol = hasParent ? "w.parent" : "NULL";
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const rows = db.prepare(`SELECT t.signature, t.wallet, w.label, w.owner, c.type, t.block_time, t.fee_lamports, t.fee_payer
-    FROM transactions t JOIN wallets w ON w.address = t.wallet JOIN classifications c ON c.signature = t.signature AND c.wallet = t.wallet
+  const rows = db.prepare(`SELECT t.signature, t.wallet, COALESCE(p.label, w.label) AS label, w.owner, ${parentCol} AS parent, c.type, t.block_time, t.fee_lamports, t.fee_payer
+    FROM transactions t JOIN wallets w ON w.address = t.wallet LEFT JOIN wallets p ON p.address = ${parentCol}
+    JOIN classifications c ON c.signature = t.signature AND c.wallet = t.wallet
     ORDER BY t.block_time, t.signature`).all() as any[];
   const legs = db.prepare("SELECT symbol, delta_raw, gbp_value FROM movements WHERE signature = ? AND wallet = ?");
   return rows.map((r) => {
@@ -14,7 +18,7 @@ export function readTxs(db: DatabaseSync): TxRow[] {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const ls = (legs.all(r.signature, r.wallet) as any[]).map((l) => ({ symbol: l.symbol as string, deltaRaw: BigInt(l.delta_raw), gbp: l.gbp_value === null ? null : Number(l.gbp_value) }));
     return { signature: r.signature, wallet: r.wallet, label: r.label, type: r.type, blockTime: Number(r.block_time),
-      feeLamports: Number(r.fee_lamports), walletPaidFee: r.fee_payer === r.wallet, legs: ls };
+      feeLamports: Number(r.fee_lamports), walletPaidFee: r.fee_payer === r.wallet, legs: ls, escrowOf: r.parent ?? undefined };
   });
 }
 

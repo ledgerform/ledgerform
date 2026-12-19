@@ -4,7 +4,8 @@ import { fileURLToPath } from "node:url";
 
 export const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 export const DATA_DIR = path.join(ROOT, "data");
-export const DB_FILE = path.join(DATA_DIR, "ledger.db");
+/** LEDGER_DB overrides the database path (used for dry runs on a copy). */
+export const DB_FILE = process.env.LEDGER_DB || path.join(DATA_DIR, "ledger.db");
 
 export const PROGRAMS = {
   system: "11111111111111111111111111111111",
