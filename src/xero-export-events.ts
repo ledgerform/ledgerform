@@ -28,6 +28,8 @@ async function main(): Promise<number> {
   const journals = buildEventJournals(pool.events, pool.rows);
   console.log(`Mode: ${commit ? "COMMIT (DRAFT journals only)" : "DRY RUN (reads Xero, writes nothing)"}   events ${pool.events.length} -> journals ${journals.length}`);
   if (pool.warnings.length) for (const w of pool.warnings) console.log(`  warning: ${w}`);
+  for (const c of pool.check) console.log(`  pool vs holdings ${c.token}: ${c.ok ? "OK" : `MISMATCH diff ${c.diff}`}`);
+  if (pool.errors.length) for (const e of pool.errors) console.log(`  ERROR: ${e}`);
 
   const env = loadEnv();
   const xero = new XeroClient();

@@ -75,6 +75,15 @@ Xero:
 Holdings are carried at pooled cost per token, so the holdings accounts equal the Section 104 pool cost
 (within line rounding).
 
+**Perps collateral** in any pooled token (SOL, USDC) is not disposed of when posted. At close the collateral token
+is treated as disposed of for the market value of everything received back, less the network fee, and the tokens
+received are acquired at market value. Collateral withdrawals return the token. *v1 assumption, for adviser review.*
+
+**Checks that stop a run passing quietly:** a close with no matched collateral (a partial close, a missing open, an
+unsupported pattern) and any token movement the engine does not pool are reported as **errors**. Every run also
+checks pooled quantity per token against everything owned (wallet balances, custodial lots, amounts in positions,
+requests and DCA escrow), within dust tolerance; a mismatch is an error.
+
 ## Configuration
 
 - `config/wallets.json`: each lower-case key is a wallet (its upper-cased key is the label used for tracking);
@@ -99,8 +108,10 @@ network access or Xero connection is needed. Covered:
 - Solana only; SOL, wSOL and USDC pooled. Jupiter Perps and Jupiter Recurring patterns are recognised;
   other protocols show up as `unknown` for review.
 - Jupiter Recurring (DCA) fills that stay inside the order account are not visible until they reach the wallet.
-- Perps collateral is treated as disposed at close for what comes back; network fees are small disposals and an
-  incidental cost of the swap or close they belong to. Both need adviser confirmation.
+- Perps collateral (any pooled token) is treated as disposed at close for what comes back; network fees are small
+  disposals and an incidental cost of the swap or close they belong to. Both need adviser confirmation.
+- Partial closes are not yet disposed of in proportion: the first close disposes of all collateral and a later close
+  in the same position is reported as an error.
 - GBP prices come from Coinbase 1-minute candles; gaps longer than 10 minutes are reported, not guessed.
 - UK rules for individuals only. Companies use different rules.
 

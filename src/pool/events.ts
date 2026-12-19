@@ -2,10 +2,12 @@
 // Treatment (v1; perps and fee points to be confirmed by an adviser, see report):
 //  - swap / dca_fill: disposal of the token(s) given; proceeds = market value of what was received, less the wallet's
 //    network fee (incidental cost of disposal); the token received is acquired at its market value.
-//  - perps_open / perps_collateral(out): collateral moves into the position (not a disposal; stays in the pool).
+//  - perps_open / perps_collateral: collateral in ANY pooled token moves into the position (not a disposal; stays in
+//    the pool); a collateral withdrawal returns it.
 //  - perps_tpsl / perps_limit_place / dca_deposit: escrow or rent (not a disposal). perps_request_cancel: escrow back;
 //    any excess over open requests is a rent refund that belongs to the last close (extra proceeds + SOL acquired).
-//  - perps_close: disposal of all collateral posted since the previous close; proceeds = market value of everything
+//  - perps_close: disposal of all collateral posted since the previous close, per token (v1 assumption for adviser
+//    review: the collateral token is disposed of at close); proceeds = market value of everything
 //    received in the close, less the wallet's fee; the tokens received are acquired at market value.
 //  - network fee paid by the wallet: disposal of that SOL at market value (spending crypto).
 //  - transfers between own wallets / exchange deposits and withdrawals: not disposals.
@@ -29,10 +31,19 @@ const tokenOf = (s: string): Token | null => (s === "SOL" || s === "wSOL" ? "SOL
 export const ukDate = (ts: number) => new Date(ts * 1000).toLocaleDateString("en-CA", { timeZone: "Europe/London" });
 const units = (t: Token, raw: number) => raw / 10 ** DECIMALS[t];
 
-export function buildEvents(txs: TxRow[], manual: ManualRow[], priceAt: PriceAt): { events: Event[]; warnings: string[] } {
-  const warnings: string[] = [];
+export interface BuildResult {
+  events: Event[]; warnings: string[];
+  errors: string[];                       // must not pass unnoticed: unmatched closes, unpooled tokens, bad withdrawals
+  holdings: Map<Token, number>;           // independent count of everything owned (wallets + custodial + escrow/collateral)
+}
+
+export function buildEvents(txs: TxRow[], manual: ManualRow[], priceAt: PriceAt): BuildResult {
+  const warnings: string[] = [], errors: string[] = [];
   const events: Event[] = [];
-  const collateral = new Map<string, number>();       // wallet -> SOL base units posted to open positions
+  const collateral = new Map<string, Map<Token, number>>();   // wallet -> token -> base units posted to open positions
+  const walletNet = new Map<Token, number>(), custodial = new Map<Token, number>(), dcaEscrow = new Map<Token, number>();
+  const bump = (m: Map<Token, number>, t: Token, v: number) => m.set(t, (m.get(t) ?? 0) + v);
+  const coll = (w: string) => collateral.get(w) ?? collateral.set(w, new Map()).get(w)!;
   const requests = new Map<string, number>();         // wallet -> SOL base units in request escrow / rent
   const lastClose = new Map<string, Event>();         // wallet -> last perps_close event
   let seq = 0;
@@ -59,12 +70,14 @@ export function buildEvents(txs: TxRow[], manual: ManualRow[], priceAt: PriceAt)
       if (m.kind === "acquisition" && raw > 0) {
         if (m.costGbp === null) { warnings.push(`manual ${m.id}: acquisition without cost`); continue; }
         ev.acqs.push({ id: `${ev.id}:a`, eventId: ev.id, token: t, ts: m.ts, date: ev.date, qty: raw, cost: m.costGbp });
+        bump(custodial, t, raw);
       } else if (raw < 0) {
         const p = priceAt(t, m.ts);
         if (!p) { warnings.push(`manual ${m.id}: no GBP price at ${new Date(m.ts * 1000).toISOString()}`); continue; }
         ev.priceSource = p.source;
         ev.disps.push({ id: `${ev.id}:d`, eventId: ev.id, token: t, ts: m.ts, date: ev.date, qty: -raw, proceeds: units(t, -raw) * p.gbp });
         ev.kind = "exchange_fee";
+        bump(custodial, t, raw);
       } else continue;
       events.push(ev);
       continue;
@@ -75,7 +88,15 @@ export function buildEvents(txs: TxRow[], manual: ManualRow[], priceAt: PriceAt)
     // trade deltas: SOL excludes the network fee the wallet paid
     const fee = tx.walletPaidFee ? tx.feeLamports : 0;
     const delta = new Map<Token, number>();
-    for (const l of tx.legs) { const t = tokenOf(l.symbol); if (t) delta.set(t, (delta.get(t) ?? 0) + Number(l.deltaRaw)); }
+    for (const l of tx.legs) {
+      const t = tokenOf(l.symbol);
+      if (!t) { if (l.deltaRaw !== 0n) errors.push(`${tx.signature.slice(0, 8)} ${tx.label}: token ${l.symbol} moved but is not pooled`); continue; }
+      delta.set(t, (delta.get(t) ?? 0) + Number(l.deltaRaw));
+      bump(walletNet, t, Number(l.deltaRaw));
+    }
+    // custody moves between the owner's exchange accounts and wallets are not disposals: mirror them in custodial holdings
+    if (tx.type === "deposit_from_exchange") for (const [t, raw] of delta) if (raw > 0) bump(custodial, t, -raw);
+    if (tx.type === "withdraw_to_exchange") for (const [t, raw] of delta) if (raw < 0) bump(custodial, t, -raw);
     if (fee) delta.set("SOL", (delta.get("SOL") ?? 0) + fee);
     const solP = unitPrice("SOL", tx.blockTime, tx.legs);
     const feeGbp = fee && solP ? units("SOL", fee) * solP.gbp : 0;
@@ -106,14 +127,22 @@ export function buildEvents(txs: TxRow[], manual: ManualRow[], priceAt: PriceAt)
         break;
       }
       case "perps_open": case "perps_collateral": {
-        const sol = delta.get("SOL") ?? 0;
-        collateral.set(tx.wallet, (collateral.get(tx.wallet) ?? 0) - sol);   // out (negative delta) adds collateral
-        ev.note = `collateral ${sol < 0 ? "posted" : "withdrawn"} ${units("SOL", Math.abs(sol))} SOL (not a disposal)`;
+        const c = coll(tx.wallet), parts: string[] = [];
+        for (const [t, raw] of delta) {
+          if (raw < 0) { c.set(t, (c.get(t) ?? 0) - raw); parts.push(`posted ${units(t, -raw)} ${t}`); }
+          else if (raw > 0) {
+            const posted = c.get(t) ?? 0, back = Math.min(posted, raw);
+            c.set(t, posted - back); parts.push(`withdrawn ${units(t, back)} ${t}`);
+            if (raw > back) errors.push(`${tx.signature.slice(0, 8)} ${tx.label}: collateral withdrawal of ${units(t, raw)} ${t} exceeds posted ${units(t, posted)}`);
+          }
+        }
+        ev.note = `collateral ${parts.join(", ") || "unchanged"} (not a disposal)`;
         break;
       }
       case "perps_tpsl": case "perps_limit_place": case "dca_deposit": {
         const sol = delta.get("SOL") ?? 0;
         if (tx.type !== "dca_deposit") requests.set(tx.wallet, (requests.get(tx.wallet) ?? 0) - sol);
+        else for (const [t, raw] of delta) if (raw < 0) bump(dcaEscrow, t, -raw);
         ev.note = `escrow/rent ${tx.type} (not a disposal)`;
         break;
       }
@@ -128,30 +157,39 @@ export function buildEvents(txs: TxRow[], manual: ManualRow[], priceAt: PriceAt)
           const p = unitPrice("SOL", tx.blockTime, tx.legs);
           if (lc && p) {                                     // rent refund belonging to the last closed position
             const gbp = units("SOL", extra) * p.gbp;
-            lc.disps.forEach((d) => { d.proceeds += gbp * (d.qty / lc.disps.reduce((s, x) => s + x.qty, 0)); });
+            // spread over the close's main disposals by their proceeds (never by quantity: tokens have different units)
+            const main = lc.disps.filter((d) => !d.id.endsWith(":fee"));
+            const tgt = main.length ? main : lc.disps, tot = tgt.reduce((s, x) => s + Math.max(0, x.proceeds), 0);
+            tgt.forEach((d) => { d.proceeds += tot > 0 ? gbp * (Math.max(0, d.proceeds) / tot) : gbp / tgt.length; });
             lc.acqs.push({ id: `${lc.id}:r${lc.acqs.length}`, eventId: lc.id, token: "SOL", ts: tx.blockTime, date: ev.date, qty: extra, cost: gbp });
             ev.note = `rent refund ${units("SOL", extra)} SOL, added to the proceeds of ${lc.id}`;
           } else {
-            collateral.set(tx.wallet, (collateral.get(tx.wallet) ?? 0) - extra);   // refund before any close: escrow back
+            const c = coll(tx.wallet); c.set("SOL", (c.get("SOL") ?? 0) - extra);   // refund before any close: escrow back
             ev.note = `rent refund ${units("SOL", extra)} SOL before close (escrow back)`;
           }
         } else ev.note = "request escrow returned (not a disposal)";
         break;
       }
       case "perps_close": {
-        const posted = collateral.get(tx.wallet) ?? 0;
-        if (posted <= 0) warnings.push(`${tx.signature.slice(0, 8)}: perps_close with no posted collateral`);
+        const c = coll(tx.wallet);
+        const posted = [...c].filter(([, q]) => q > 0);
+        if (!posted.length) errors.push(`${tx.signature.slice(0, 8)} ${tx.label}: perps_close with no matched collateral (partial close, missing open, or unsupported pattern) - nothing disposed`);
         // SOL coming back in the close first settles open request escrow (TP/SL / request rent); only the rest is proceeds.
         const solIn = Math.max(0, delta.get("SOL") ?? 0);
         const settle = Math.min(requests.get(tx.wallet) ?? 0, solIn);
         if (settle > 0) { requests.set(tx.wallet, (requests.get(tx.wallet) ?? 0) - settle); delta.set("SOL", (delta.get("SOL") ?? 0) - settle); }
         const rec = received();
         const totalRec = rec.reduce((s, r) => s + r.gbp, 0);
-        if (posted > 0) ev.disps.push({ id: `${ev.id}:d0`, eventId: ev.id, token: "SOL", ts: tx.blockTime, date: ev.date, qty: posted, proceeds: totalRec - feeGbp });
+        // proceeds split across the collateral tokens by their market value at the close
+        const mv = posted.map(([t, q]) => ({ t, q, v: (unitPrice(t, tx.blockTime, tx.legs)?.gbp ?? NaN) * units(t, q) }));
+        if (mv.some((m) => Number.isNaN(m.v))) errors.push(`${tx.signature.slice(0, 8)}: no GBP price for a collateral token at close`);
+        const totalMv = mv.reduce((s, m) => s + (Number.isNaN(m.v) ? 0 : m.v), 0);
+        mv.forEach((m, k) => ev.disps.push({ id: `${ev.id}:d${k}`, eventId: ev.id, token: m.t, ts: tx.blockTime, date: ev.date, qty: m.q,
+          proceeds: (totalRec - feeGbp) * (totalMv > 0 && !Number.isNaN(m.v) ? m.v / totalMv : 1 / mv.length) }));
         addAcqs(rec);
-        collateral.set(tx.wallet, 0);
+        collateral.set(tx.wallet, new Map());
         lastClose.set(tx.wallet, ev);
-        ev.note = `position closed: collateral ${units("SOL", posted)} SOL; received ${rec.map((r) => `${units(r.t, r.raw)} ${r.t}`).join(" + ") || "nothing"}`;
+        ev.note = `position closed: collateral ${posted.map(([t, q]) => `${units(t, q)} ${t}`).join(" + ") || "none"}; received ${rec.map((r) => `${units(r.t, r.raw)} ${r.t}`).join(" + ") || "nothing"}`;
         break;
       }
       case "unknown":
@@ -163,5 +201,13 @@ export function buildEvents(txs: TxRow[], manual: ManualRow[], priceAt: PriceAt)
     if (fee && solP) ev.disps.push({ id: `${ev.id}:fee`, eventId: ev.id, token: "SOL", ts: tx.blockTime, date: ev.date, qty: fee, proceeds: feeGbp });
     events.push(ev);
   }
-  return { events, warnings };
+  // everything owned = wallet balances + custodial balances + amounts parked in positions / requests / DCA escrow
+  const holdings = new Map<Token, number>();
+  for (const t of ["SOL", "USDC"] as Token[]) {
+    let h = (walletNet.get(t) ?? 0) + (custodial.get(t) ?? 0) + (dcaEscrow.get(t) ?? 0);
+    for (const c of collateral.values()) h += c.get(t) ?? 0;
+    if (t === "SOL") for (const r of requests.values()) h += r;
+    holdings.set(t, h);
+  }
+  return { events, warnings, errors, holdings };
 }
