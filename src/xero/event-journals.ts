@@ -4,14 +4,14 @@
 //   balancing line      purchase from personal money -> Cr suspense (personal funds);
 //                       anything else -> realised gain (Cr) / loss (Dr) on the gain/loss account
 // Events that move nothing at cost (transfers, escrow, collateral, sub-penny fees) produce no journal.
-import type { MatchRow, Token } from "../pool/cgt.js";
+import { type MatchRow, type Token, TOKENS } from "../pool/cgt.js";
 import type { Event } from "../pool/events.js";
 
-export type Acct = "SOL_HOLD" | "USDC_HOLD" | "GAINLOSS" | "FUNDING";
+export type Acct = "SOL_HOLD" | "USDC_HOLD" | "POL_HOLD" | "GAINLOSS" | "FUNDING";
 export interface EvLine { pence: number; acct: Acct; description: string; option: string }
 export interface EvJournal { ref: string; date: string; eventId: string; kind: string; wallet: string; narration: string; lines: EvLine[]; gainPence: number }
 
-const HOLD: Record<Token, Acct> = { SOL: "SOL_HOLD", USDC: "USDC_HOLD" };
+const HOLD: Record<Token, Acct> = { SOL: "SOL_HOLD", USDC: "USDC_HOLD", POL: "POL_HOLD" };
 const p = (gbp: number) => Math.round(gbp * 100);
 
 export function refForEvent(e: Event): string {
@@ -30,7 +30,7 @@ export function buildEventJournals(events: Event[], rows: MatchRow[]): EvJournal
     const opt = e.wallet;
     const lines: EvLine[] = [];
     const desc = (t: Token, side: string) => `${side} ${t} at ${side === "Acquired" ? "cost" : "pooled cost"} (${e.kind})`;
-    for (const t of ["SOL", "USDC"] as Token[]) {
+    for (const t of TOKENS) {
       const acq = e.acqs.filter((a) => a.token === t).reduce((s, a) => s + a.cost, 0);
       const dis = e.disps.filter((d) => d.token === t).reduce((s, d) => s + (costByDisp.get(d.id) ?? 0), 0);
       if (p(acq)) lines.push({ pence: p(acq), acct: HOLD[t], description: desc(t, "Acquired"), option: opt });

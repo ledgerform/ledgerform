@@ -16,7 +16,7 @@
 //    funding the escrow and withdrawing from it are own-account transfers (no event, nothing counted twice).
 //  - manual acquisition (exchange or other off-chain purchase): acquisition at its recorded GBP cost. Manual "other" negative amounts
 //    (exchange withdrawal fees paid in the token): disposal at market value.
-import type { Acq, Disp, Token } from "./cgt.js";
+import { type Acq, type Disp, type Token, TOKENS } from "./cgt.js";
 
 export interface TxRow {
   signature: string; wallet: string; label: string; type: string; blockTime: number; feeLamports: number; walletPaidFee: boolean;
@@ -24,15 +24,15 @@ export interface TxRow {
   /** Set for rows of an escrow sub-account (e.g. a DCA order escrow): the owning wallet's address. */
   escrowOf?: string;
 }
-export interface ManualRow { id: string; kind: string; ts: number; asset: string; amount: string; costGbp: number | null; location: string }
+export interface ManualRow { id: string; kind: string; ts: number; asset: string; amount: string; costGbp: number | null; location: string; considerationGbp?: number | null; reference?: string | null }
 export interface Event {
   id: string; ts: number; date: string; wallet: string; kind: string; signature?: string; note: string; priceSource: string;
   acqs: Acq[]; disps: Disp[];
 }
 export type PriceAt = (token: Token, ts: number) => { gbp: number; source: string } | null;
 
-export const DECIMALS: Record<Token, number> = { SOL: 9, USDC: 6 };
-const tokenOf = (s: string): Token | null => (s === "SOL" || s === "wSOL" ? "SOL" : s === "USDC" ? "USDC" : null);
+export const DECIMALS: Record<Token, number> = { SOL: 9, USDC: 6, POL: 8 };   // POL: 8 internal decimals (manual entries only)
+const tokenOf = (s: string): Token | null => (s === "SOL" || s === "wSOL" ? "SOL" : s === "USDC" ? "USDC" : s === "POL" ? "POL" : null);
 export const ukDate = (ts: number) => new Date(ts * 1000).toLocaleDateString("en-CA", { timeZone: "Europe/London" });
 const units = (t: Token, raw: number) => raw / 10 ** DECIMALS[t];
 
@@ -40,10 +40,15 @@ export interface BuildResult {
   events: Event[]; warnings: string[];
   errors: string[];                       // must not pass unnoticed: unmatched closes, unpooled tokens, bad withdrawals
   holdings: Map<Token, number>;           // independent count of everything owned (wallets + custodial + escrow/collateral)
+  /** Stock-perp settlements (non-crypto derivatives): reported, not treated as crypto gains. */
+  stockPerps: StockPerp[];
 }
+export interface StockPerp { eventId: string; date: string; wallet: string; signature: string; postedGbp: number; receivedGbp: number; pnlGbp: number; note: string }
+export const STOCK_PERP_FLAG = "non-crypto derivative: separate treatment, adviser to confirm";
 
-export function buildEvents(txs: TxRow[], manual: ManualRow[], priceAt: PriceAt): BuildResult {
+export function buildEvents(txs: TxRow[], manual: ManualRow[], priceAt: PriceAt, opts: { stockPerps?: Set<string> } = {}): BuildResult {
   const warnings: string[] = [], errors: string[] = [];
+  const stockPerps: StockPerp[] = [];
   const events: Event[] = [];
   const collateral = new Map<string, Map<Token, number>>();   // wallet -> token -> base units posted to open positions
   const walletNet = new Map<Token, number>(), custodial = new Map<Token, number>(), dcaEscrow = new Map<Token, number>();
@@ -79,10 +84,38 @@ export function buildEvents(txs: TxRow[], manual: ManualRow[], priceAt: PriceAt)
       if (m.asset === "GBP") continue;   // fiat-only records (e.g. a card/deposit fee) are not cryptoasset events
       if (!t) { warnings.push(`manual ${m.id}: asset ${m.asset} not pooled`); continue; }
       const raw = Math.round(Number(m.amount) * 10 ** DECIMALS[t]);
-      const ev: Event = { id: `M-${m.id}`, ts: m.ts, date: ukDate(m.ts), wallet: "CUSTODIAL", kind: `manual_${m.kind}`, note: `${m.location}`, priceSource: "recorded cost", acqs: [], disps: [] };
+      // a manual swap is two entries (swap_out = disposal with proceeds, swap_in = acquisition at cost) sharing a reference:
+      // they form ONE event, so the journal shows the trade (Dr token in, Cr token out, gain/loss) rather than a funding line
+      const swapKey = (m.kind === "swap_out" || m.kind === "swap_in") && m.reference ? `S-${m.reference}` : null;
+      if ((m.kind === "swap_out" || m.kind === "swap_in") && !swapKey) { errors.push(`manual ${m.id}: ${m.kind} without a reference linking its other leg`); continue; }
+      const existing = swapKey ? events.find((e) => e.id === swapKey) : undefined;
+      const ev: Event = existing ?? { id: swapKey ?? `M-${m.id}`, ts: m.ts, date: ukDate(m.ts), wallet: "CUSTODIAL", kind: swapKey ? "manual_swap" : `manual_${m.kind}`,
+        note: `${m.location}`, priceSource: "recorded cost", acqs: [], disps: [] };
+      if (m.kind === "swap_in" && raw > 0) {
+        if (m.costGbp === null) { errors.push(`manual ${m.id}: swap_in without cost`); continue; }
+        ev.acqs.push({ id: `${ev.id}:a${ev.acqs.length}`, eventId: ev.id, token: t, ts: m.ts, date: ukDate(m.ts), qty: raw, cost: m.costGbp });
+        bump(custodial, t, raw);
+        if (!existing) events.push(ev);
+        continue;
+      }
+      if (m.kind === "swap_out" && raw < 0) {
+        if (m.considerationGbp == null) { errors.push(`manual ${m.id}: swap_out without proceeds (consideration_gbp)`); continue; }
+        ev.disps.push({ id: `${ev.id}:d${ev.disps.length}`, eventId: ev.id, token: t, ts: m.ts, date: ukDate(m.ts), qty: -raw, proceeds: m.considerationGbp });
+        bump(custodial, t, raw);
+        ev.note = `cross-asset swap: ${m.location}`;
+        if (!existing) events.push(ev);
+        continue;
+      }
       if (m.kind === "acquisition" && raw > 0) {
         if (m.costGbp === null) { warnings.push(`manual ${m.id}: acquisition without cost`); continue; }
         ev.acqs.push({ id: `${ev.id}:a`, eventId: ev.id, token: t, ts: m.ts, date: ev.date, qty: raw, cost: m.costGbp });
+        bump(custodial, t, raw);
+      } else if (raw < 0 && m.kind === "disposal") {
+        // a disposal recorded with its GBP proceeds (e.g. a cross-chain swap out of POL, or a fee paid in POL)
+        if (m.considerationGbp == null) { errors.push(`manual ${m.id}: disposal without proceeds (consideration_gbp)`); continue; }
+        ev.disps.push({ id: `${ev.id}:d`, eventId: ev.id, token: t, ts: m.ts, date: ev.date, qty: -raw, proceeds: m.considerationGbp });
+        ev.kind = "manual_disposal";
+        ev.priceSource = "recorded proceeds";
         bump(custodial, t, raw);
       } else if (raw < 0) {
         const p = priceAt(t, m.ts);
@@ -211,7 +244,35 @@ export function buildEvents(txs: TxRow[], manual: ManualRow[], priceAt: PriceAt)
         } else ev.note = "request escrow returned (not a disposal)";
         break;
       }
-      case "perps_close": {
+      case "perps_close": if (opts.stockPerps?.has(tx.label)) {
+        // STOCK perp: a non-crypto derivative. The crypto "collateral disposed at close" rule is NOT applied.
+        // Collateral coming back up to the amount posted is the owner's own cash returning (no event). Any excess
+        // received is acquired at market value and any shortfall disposed of at market value, so the crypto pools
+        // stay exact; the derivative P&L itself is reported separately, flagged for the adviser.
+        const c = coll(tx.wallet);
+        const solIn = Math.max(0, delta.get("SOL") ?? 0);
+        const settle = Math.min(requests.get(tx.wallet) ?? 0, solIn);
+        if (settle > 0) { requests.set(tx.wallet, (requests.get(tx.wallet) ?? 0) - settle); delta.set("SOL", (delta.get("SOL") ?? 0) - settle); }
+        const posted = new Map([...c].filter(([, q]) => q > 0));
+        if (!posted.size) errors.push(`${tx.signature.slice(0, 8)} ${tx.label}: stock-perp close with no matched collateral`);
+        let postedGbp = 0, receivedGbp = 0, k = 0;
+        for (const t of new Set<Token>([...posted.keys(), ...[...delta].filter(([, r]) => r > 0).map(([t2]) => t2)])) {
+          const p = unitPrice(t, tx.blockTime, tx.legs);
+          if (!p) { errors.push(`${tx.signature.slice(0, 8)}: no ${t} price for a stock-perp close`); continue; }
+          const out = posted.get(t) ?? 0, back = Math.max(0, delta.get(t) ?? 0);
+          postedGbp += units(t, out) * p.gbp; receivedGbp += units(t, back) * p.gbp;
+          if (back > out) ev.acqs.push({ id: `${ev.id}:sa${k++}`, eventId: ev.id, token: t, ts: tx.blockTime, date: ev.date, qty: back - out, cost: units(t, back - out) * p.gbp });
+          if (out > back) ev.disps.push({ id: `${ev.id}:sd${k++}`, eventId: ev.id, token: t, ts: tx.blockTime, date: ev.date, qty: out - back, proceeds: units(t, out - back) * p.gbp });
+        }
+        if (posted.size && [...delta].some(([t, r]) => r > 0 && !posted.has(t))) warnings.push(`${tx.signature.slice(0, 8)} ${tx.label}: stock perp settled in a different token from its collateral`);
+        collateral.set(tx.wallet, new Map());
+        lastClose.set(tx.wallet, ev);
+        const pnl = receivedGbp - postedGbp - feeGbp;
+        stockPerps.push({ eventId: ev.id, date: ev.date, wallet: tx.label, signature: tx.signature, postedGbp, receivedGbp, pnlGbp: pnl, note: STOCK_PERP_FLAG });
+        ev.kind = "stock_perp_close";
+        ev.note = `stock perp closed: posted £${postedGbp.toFixed(2)}, received £${receivedGbp.toFixed(2)}, P&L £${pnl.toFixed(2)} (${STOCK_PERP_FLAG})`;
+        break;
+      } else {
         const c = coll(tx.wallet);
         const posted = [...c].filter(([, q]) => q > 0);
         if (!posted.length) errors.push(`${tx.signature.slice(0, 8)} ${tx.label}: perps_close with no matched collateral (partial close, missing open, or unsupported pattern) - nothing disposed`);
@@ -258,11 +319,11 @@ export function buildEvents(txs: TxRow[], manual: ManualRow[], priceAt: PriceAt)
   }
   // everything owned = wallet balances + custodial balances + amounts parked in positions / requests / DCA escrow
   const holdings = new Map<Token, number>();
-  for (const t of ["SOL", "USDC"] as Token[]) {
+  for (const t of TOKENS) {
     let h = (walletNet.get(t) ?? 0) + (custodial.get(t) ?? 0) + (dcaEscrow.get(t) ?? 0);
     for (const c of collateral.values()) h += c.get(t) ?? 0;
     if (t === "SOL") for (const r of requests.values()) h += r;
     holdings.set(t, h);
   }
-  return { events, warnings, errors, holdings };
+  return { events, warnings, errors, holdings, stockPerps };
 }

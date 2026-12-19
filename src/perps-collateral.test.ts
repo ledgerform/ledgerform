@@ -6,7 +6,7 @@ import { buildEvents, type ManualRow, type TxRow } from "./pool/events.js";
 import { poolVsHoldings } from "./pool.js";
 
 const W = "FakePerpsWa11et11111111111111111111111111";
-const price = (t: "SOL" | "USDC") => ({ gbp: t === "SOL" ? 44 : 0.78, source: "test" });
+const price = (t: string) => ({ gbp: t === "SOL" ? 44 : 0.78, source: "test" });
 const lot: ManualRow = { id: "usdc-lot", kind: "acquisition", ts: 1796000000, asset: "USDC", amount: "100", costGbp: 78, location: "Example Exchange" };
 const solLot: ManualRow = { id: "sol-lot", kind: "acquisition", ts: 1796000000, asset: "SOL", amount: "1", costGbp: 45, location: "Example Exchange" };
 const tx = (o: Partial<TxRow>): TxRow => ({ signature: "FakeSig11111111", wallet: W, label: "PERPS", type: "perps_open", blockTime: 1797600000,

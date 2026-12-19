@@ -40,6 +40,12 @@ export function loadWallets(): Wallets {
   return JSON.parse(fs.readFileSync(path.join(ROOT, "config", "wallets.json"), "utf8")) as Wallets;
 }
 
+/** Upper-cased labels of wallets whose perps are stock perps (non-crypto derivatives): config "scopes": {"<key>": "stock-perps"}. */
+export function stockPerpsLabels(w: Wallets = loadWallets()): Set<string> {
+  const sc = (w as { scopes?: Record<string, string> }).scopes ?? {};
+  return new Set(Object.entries(sc).filter(([k, v]) => !k.startsWith("_") && v === "stock-perps").map(([k]) => k.toUpperCase()));
+}
+
 export function loadCounterparties(): Counterparties {
   const c = JSON.parse(fs.readFileSync(path.join(ROOT, "config", "counterparties.json"), "utf8")) as Counterparties;
   return { exchanges: c.exchanges ?? {}, jupiterRecurringSigners: c.jupiterRecurringSigners ?? [], dustMaxLamports: c.dustMaxLamports ?? 10_000 };
@@ -49,7 +55,7 @@ export function loadCounterparties(): Counterparties {
 export function ownWallets(w: Wallets): Record<string, string> {
   const out: Record<string, string> = {};
   for (const [k, v] of Object.entries(w)) {
-    if (k === "owners" || k.startsWith("_")) continue;
+    if (k === "owners" || k === "scopes" || k.startsWith("_")) continue;
     if (typeof v !== "string" || !/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(v)) throw new Error(`config/wallets.json: "${k}" is not a Solana address`);
     if (!/^[a-z]+$/.test(k)) throw new Error(`config/wallets.json: wallet key "${k}" must be lower-case letters (it becomes the label)`);
     if (out[v]) throw new Error(`config/wallets.json: address for "${k}" is already listed as ${out[v]}`);

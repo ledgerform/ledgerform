@@ -24,9 +24,10 @@ export function readTxs(db: DatabaseSync): TxRow[] {
 
 export function readManual(db: DatabaseSync): ManualRow[] {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  return (db.prepare("SELECT id, owner, kind, ts, asset, amount, cost_gbp, location FROM manual_entries ORDER BY ts").all() as any[]).map((m) => {
+  return (db.prepare("SELECT id, owner, kind, ts, asset, amount, cost_gbp, consideration_gbp, location, reference FROM manual_entries ORDER BY ts").all() as any[]).map((m) => {
     if (m.owner !== "personal") throw new Error(`manual ${m.id} owner ${m.owner}: personal only`);
-    return { id: m.id, kind: m.kind, ts: Number(m.ts), asset: m.asset, amount: m.amount, costGbp: m.cost_gbp === null ? null : Number(m.cost_gbp), location: m.location };
+    return { id: m.id, kind: m.kind, ts: Number(m.ts), asset: m.asset, amount: m.amount, costGbp: m.cost_gbp === null ? null : Number(m.cost_gbp), location: m.location,
+      considerationGbp: m.consideration_gbp === null ? null : Number(m.consideration_gbp), reference: m.reference ?? null };
   });
 }
 

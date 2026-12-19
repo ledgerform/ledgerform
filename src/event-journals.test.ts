@@ -35,7 +35,7 @@ test("swap: Dr SOL at value, Cr USDC at pooled cost, gain/loss balances; no jour
 
 // ---- changed check / correction ----
 import { adjustmentJournal, diffJournal, remainingCorrection } from "./xero/event-journals.js";
-const codes = { SOL_HOLD: "SOLHT", USDC_HOLD: "USDCHT", GAINLOSS: "SOLGT", FUNDING: "850" } as const;
+const codes = { SOL_HOLD: "SOLHT", USDC_HOLD: "USDCHT", POL_HOLD: "POLHT", GAINLOSS: "SOLGT", FUNDING: "850" } as const;
 
 test("changed check: only account+option pairs that differ are reported", () => {
   const [j] = journalsFor([], [{ ...lot, costGbp: 149.7 }]);

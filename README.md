@@ -70,6 +70,7 @@ Xero:
 | Swap (a disposal) | Dr token received at market value, Cr token given at pooled cost, gain/loss balances |
 | Perps close | Cr SOL collateral at pooled cost, Dr tokens received at market value, gain/loss balances |
 | Network / exchange fee paid in tokens | small disposal at market value; cost booked to gain/loss |
+| Asset swapped on another chain (manual `swap_out` + `swap_in` sharing a `reference`) | one journal: Dr token in at value, Cr token out at pooled cost, gain/loss balances |
 | DCA order fill (inside the order's escrow) | like a swap: Dr output token at value, Cr input token at pooled cost, gain/loss balances |
 | Transfers between own wallets, exchange deposits, collateral posted, TP/SL rents, limit place/cancel, DCA escrow funding/withdrawal | no journal (not disposals) |
 
@@ -89,6 +90,9 @@ requests and DCA escrow), within dust tolerance; a mismatch is an error.
 
 - `config/wallets.json`: each lower-case key is a wallet (its upper-cased key is the label used for tracking);
   `owners` maps label to `personal` or `business:<entity>`.
+  `scopes` marks special wallets: `"<key>": "stock-perps"` means perps in that wallet are stock perps, which are
+  non-crypto derivatives: each settlement is reported with its P&L and flagged "separate treatment, adviser to confirm".
+  The crypto collateral rule is not applied to them; only the USDC moving in and out is pooled.
 - `config/counterparties.json`: exchange withdrawal addresses (label them from the exchange's own records) and
   Jupiter Recurring co-signers.
 - Manual entries (off-chain purchases, exchange fees, rewards): `npm run ledger -- --add-manual entries.json`.
@@ -106,7 +110,8 @@ network access or Xero connection is needed. Covered:
 
 ## Limits
 
-- Solana only; SOL, wSOL and USDC pooled. Jupiter Perps and Jupiter Recurring patterns are recognised;
+- Solana only; SOL, wSOL and USDC pooled from chain data. Assets held on other chains (e.g. POL) can be pooled from
+  manual entries (`acquisition`, `disposal` with proceeds, linked `swap_out`/`swap_in`); their chains are not read. Jupiter Perps and Jupiter Recurring patterns are recognised;
   other protocols show up as `unknown` for review.
 - Jupiter Recurring (DCA) orders: the order's escrow is synced as a sub-account of its wallet, so each fill is a dated
   disposal of the input and acquisition of the output; funding, withdrawals and cancels are own-account transfers.

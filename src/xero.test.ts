@@ -22,7 +22,7 @@ test("allow list contains only demo organisations", () => {
   assert.ok(ALLOW.length >= 1 && ALLOW.every((a) => a.demo === true));
 });
 
-const price = (t: "SOL" | "USDC") => ({ gbp: t === "SOL" ? 80 : 0.8, source: "synthetic" });
+const price = (t: string) => ({ gbp: t === "SOL" ? 80 : 0.8, source: "synthetic" });
 const day = (d: number, h = 12) => Date.UTC(2030, 0, d, h) / 1000;
 const manual: ManualRow[] = [
   { id: "buy-sol", kind: "acquisition", ts: day(1), asset: "SOL", amount: "10", costGbp: 700, location: "Example Exchange" },

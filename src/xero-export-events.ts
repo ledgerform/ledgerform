@@ -15,9 +15,10 @@ export const ALLOW = [{ name: "Demo Company (UK)", demo: true }] as const;
 export const ACCOUNTS: Record<Exclude<Acct, "FUNDING">, { name: string; code: string; type: string }> = {
   SOL_HOLD: { name: "SOL holdings (test)", code: "SOLHT", type: "CURRENT" },
   USDC_HOLD: { name: "USDC holdings (test)", code: "USDCHT", type: "CURRENT" },
+  POL_HOLD: { name: "POL holdings (test)", code: "POLHT", type: "CURRENT" },
   GAINLOSS: { name: "Crypto disposals gain/loss (test)", code: "SOLGT", type: "OTHERINCOME" },
 };
-const TRACKING = { name: "SOL wallet", options: ["DCA", "SPOT", "PERPS", "USDC", "CUSTODIAL"] };
+const TRACKING = { name: "SOL wallet", options: ["DCA", "SPOT", "PERPS", "USDC", "CUSTODIAL", "STOCKS"] };
 const gbp = (pence: number) => (pence / 100).toFixed(2);
 
 async function main(): Promise<number> {
@@ -30,6 +31,7 @@ async function main(): Promise<number> {
   if (pool.warnings.length) for (const w of pool.warnings) console.log(`  warning: ${w}`);
   for (const c of pool.check) console.log(`  pool vs holdings ${c.token}: ${c.ok ? "OK" : `MISMATCH diff ${c.diff}`}`);
   if (pool.errors.length) for (const e of pool.errors) console.log(`  ERROR: ${e}`);
+  console.log(`  P&L by wallet 2026/27: ${[...pool.pnl.crypto].map(([w, v]) => `${w} £${v.toFixed(2)}`).join(", ") || "none"}${[...pool.pnl.stocks].map(([w, v]) => `; ${w} stock perps £${v.toFixed(2)} (non-crypto derivative: separate treatment, adviser to confirm)`).join("")}`);
 
   const env = loadEnv();
   const xero = new XeroClient();
@@ -110,7 +112,7 @@ async function main(): Promise<number> {
     console.log(`Correction: ${adj.ref} ${adj.lines.map((l) => `${code[l.acct]}/${l.option} ${gbp(l.pence)}`).join(", ")}`);
   }
 
-  for (const k of ["SOL_HOLD", "USDC_HOLD", "GAINLOSS"] as const) {
+  for (const k of ["SOL_HOLD", "USDC_HOLD", "POL_HOLD", "GAINLOSS"] as const) {
     if (code[k]) continue;
     const a = ACCOUNTS[k];
     let c = a.code;

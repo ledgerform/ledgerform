@@ -38,7 +38,7 @@ test("wallet side: receipts from a synced escrow, or a fill's output delivered t
 });
 
 // ---------- pooling ----------
-const price = (t: "SOL" | "USDC") => ({ gbp: t === "SOL" ? 40 : 0.8, source: "test" });
+const price = (t: string) => ({ gbp: t === "SOL" ? 40 : 0.8, source: "test" });
 const lot: ManualRow = { id: "usdc-lot", kind: "acquisition", ts: 1797000000, asset: "USDC", amount: "100", costGbp: 80, location: "Example Exchange" };
 let n = 0;
 const row = (o: Partial<TxRow>): TxRow => ({ signature: `FakeSig${String(n++).padStart(8, "0")}`, wallet: DCA, label: "DCA", type: "dca_deposit", blockTime: 1797000000,

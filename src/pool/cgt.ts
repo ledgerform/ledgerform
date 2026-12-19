@@ -3,7 +3,9 @@
 // 3) Section 104 pool at average cost. Quantities are integer base units; GBP stays unrounded until output.
 // Same-day acquisitions are treated as one acquisition and same-day disposals as one disposal (s105).
 
-export type Token = "SOL" | "USDC";
+/** Pooled cryptoassets. POL comes only from manual entries (another chain); it never moves on Solana. */
+export type Token = "SOL" | "USDC" | "POL";
+export const TOKENS: Token[] = ["SOL", "USDC", "POL"];
 export interface Acq { id: string; eventId: string; token: Token; ts: number; date: string; qty: number; cost: number }
 export interface Disp { id: string; eventId: string; token: Token; ts: number; date: string; qty: number; proceeds: number }
 export type Rule = "same-day" | "30-day" | "s104";
@@ -90,7 +92,7 @@ export function matchToken(token: Token, acqs: Acq[], disps: Disp[]): Result {
 
 export function matchAll(acqs: Acq[], disps: Disp[]): Result {
   const out: Result = { rows: [], pools: [], warnings: [] };
-  for (const t of ["SOL", "USDC"] as Token[]) {
+  for (const t of TOKENS) {
     const r = matchToken(t, acqs.filter((a) => a.token === t), disps.filter((d) => d.token === t));
     out.rows.push(...r.rows); out.pools.push(...r.pools); out.warnings.push(...r.warnings);
   }
