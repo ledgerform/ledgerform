@@ -110,6 +110,16 @@ export class Ledger {
       .run(signature, wallet, c.type, c.counterparty, c.counterpartyLabel, c.rule, c.programs.join(" "), c.notes, new Date().toISOString());
   }
 
+  /** Escrow sub-accounts already registered (wallets.parent set): address, label, parent, and the input mint they were funded with. */
+  escrowWallets(): { address: string; label: string; parent: string; inputMint: string | null }[] {
+    const rows = this.db.prepare("SELECT address, label, parent FROM wallets WHERE parent IS NOT NULL ORDER BY added_at, address").all() as { address: string; label: string; parent: string }[];
+    return rows.map((r) => {
+      const m = this.db.prepare(`SELECT m.mint FROM movements m JOIN transactions t USING (signature, wallet)
+        WHERE m.wallet = ? AND m.mint <> 'SOL' AND CAST(m.delta_raw AS INTEGER) > 0 ORDER BY t.slot LIMIT 1`).get(r.address) as { mint: string } | undefined;
+      return { ...r, inputMint: m?.mint ?? null };
+    });
+  }
+
   dcaOrders(): Map<string, { wallet: string; inputMint: string }> {
     const rows = this.db.prepare("SELECT order_account, wallet, input_mint FROM dca_orders").all() as { order_account: string; wallet: string; input_mint: string }[];
     return new Map(rows.map((r) => [r.order_account, { wallet: r.wallet, inputMint: r.input_mint }]));

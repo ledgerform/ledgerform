@@ -133,3 +133,62 @@ test("30-day rule: a SOL disposal is matched to a DCA fill bought within the nex
   const solRow = r.rows.find((x) => x.token === "SOL" && x.qty === 200_000_000)!;
   assert.equal(solRow.rule, "30-day");
 });
+
+// ---------- regression: reclassify with an empty dca_orders must re-learn the order ----------
+import { Ledger } from "./ledger/db.js";
+
+test("after dca_orders is cleared, a wallet-signed deposit to a synced escrow is still dca_deposit and re-learns the order", () => {
+  const emptyOrders: Context = { ...ctx(), dcaOrders: new Map() };
+  const c = classify(x(DCA, [mv(USDC_MINT, -50_000_000n), mv(NATIVE_SOL, -2_000_000n)], [tr(USDC_MINT, DCA, ESC, 50_000_000n)], [DCA, ESC, KEEPER]), emptyOrders);
+  assert.equal(c.type, "dca_deposit");
+  assert.equal(c.learnedOrder?.account, ESC);
+  assert.equal(c.learnedOrder?.inputMint, USDC_MINT);
+});
+
+test("registered escrows (wallets.parent) are recovered with their funding mint, independent of dca_orders", () => {
+  const db = new Ledger(":memory:");
+  db.upsertWallet(DCA, "DCA", "personal");
+  db.upsertWallet(ESC, "DCA-ESC1", "personal", DCA);
+  db.db.prepare("INSERT INTO transactions (signature, wallet, slot, block_time, fee_lamports, fee_payer, status, version, programs, instructions) VALUES (?,?,?,?,?,?,?,?,?,?)")
+    .run("FakeFundSig", ESC, 1, 1, "5000", KEEPER, "ok", "0", "", "");
+  db.db.prepare("INSERT INTO movements (signature, wallet, mint, symbol, decimals, pre_raw, post_raw, delta_raw, amount_delta) VALUES (?,?,?,?,?,?,?,?,?)")
+    .run("FakeFundSig", ESC, USDC_MINT, "USDC", 6, "0", "50000000", "50000000", "50");
+  assert.deepEqual(db.escrowWallets(), [{ address: ESC, label: "DCA-ESC1", parent: DCA, inputMint: USDC_MINT }]);
+});
+
+// ---------- the two Jupiter Recurring fill shapes seen on chain (synthetic addresses and amounts) ----------
+const GAS = "FakeGasPayer1111111111111111111111111111111";
+const POOL = "FakeAmmPoo1111111111111111111111111111111111";
+const FEEACC = "FakeFeeAcct11111111111111111111111111111111";
+
+test("keeper fill: escrow USDC to the keeper, SOL unwrapped from the escrow to the wallet = dca_fill (escrow) + dca_withdraw (wallet)", () => {
+  const trs = [tr(NATIVE_SOL, ESC, DCA, 150_000_000n), tr(USDC_MINT, ESC, KEEPER, 15_000_000n), tr(WSOL_MINT, KEEPER, VAULT, 150_000_000n), tr(NATIVE_SOL, KEEPER, ESC, 150_000_000n)];
+  assert.equal(classify(x(ESC, [mv(USDC_MINT, -15_000_000n)], trs, [KEEPER, ESC]), ctx()).type, "dca_fill");
+  assert.equal(classify(x(DCA, [mv(NATIVE_SOL, 150_000_000n)], trs, [KEEPER, ESC]), ctx()).type, "dca_withdraw");
+});
+
+test("aggregator-route fill signed by the escrow + a gas payer, SOL reaching the wallet by an account close = dca_fill + dca_withdraw", () => {
+  const trs = [tr(USDC_MINT, ESC, POOL, 15_000_000n), tr(WSOL_MINT, POOL, ESC, 150_000_000n), tr(WSOL_MINT, ESC, FEEACC, 200_000n)];
+  assert.equal(classify(x(ESC, [mv(USDC_MINT, -15_000_000n)], trs, [GAS, ESC]), ctx()).type, "dca_fill");
+  assert.equal(classify(x(DCA, [mv(NATIVE_SOL, 149_800_000n)], trs, [GAS, ESC]), ctx()).type, "dca_withdraw");
+});
+
+test("escrow token account closed by the gas payer: rent back to the wallet is dca_withdraw; a stranger's SOL is not", () => {
+  assert.equal(classify(x(DCA, [mv(NATIVE_SOL, 700_000n)], [], [GAS, ESC]), ctx()).type, "dca_withdraw");
+  assert.notEqual(classify(x(DCA, [mv(NATIVE_SOL, 700_000n)], [], [GAS]), ctx()).type, "dca_withdraw");
+});
+
+test("pooling: a route fill (output only on the wallet side) disposes the USDC and acquires the SOL; pools equal holdings", () => {
+  const t0 = 1797000000;
+  const sig = "FakeRouteFill000001";
+  const txs: TxRow[] = [
+    ...fundingPair(t0, 30_000_000n),
+    esc({ signature: sig, type: "dca_fill", blockTime: t0 + 120, legs: [{ symbol: "USDC", deltaRaw: -15_000_000n, gbp: -12 }] }),
+    row({ signature: sig, type: "dca_withdraw", blockTime: t0 + 120, legs: [{ symbol: "SOL", deltaRaw: 149_800_000n, gbp: 6.69 }] }),
+  ];
+  const b = buildEvents(txs, [lot], price);
+  assert.deepEqual(b.errors, []);
+  const ev = b.events.find((e) => e.disps.some((d) => d.token === "USDC"))!;
+  assert.equal(ev.disps[0]!.qty, 15_000_000);
+  assert.deepEqual(ev.acqs.map((a) => [a.token, a.qty]), [["SOL", 149_800_000]]);
+});

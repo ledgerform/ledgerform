@@ -115,6 +115,10 @@ network access or Xero connection is needed. Covered:
   other protocols show up as `unknown` for review.
 - Jupiter Recurring (DCA) orders: the order's escrow is synced as a sub-account of its wallet, so each fill is a dated
   disposal of the input and acquisition of the output; funding, withdrawals and cancels are own-account transfers.
+  Both fill shapes are recognised: a keeper fill whose output is unwrapped from the escrow to the wallet, and an
+  aggregator-route fill co-signed by the escrow whose output reaches the wallet by an account close. A closed escrow
+  token account's rent coming back is an own-account transfer. Jupiter may reuse an escrow keypair for a later order;
+  it stays the same sub-account. Escrows already registered survive a reclassify.
   Order terms (cycles, frequency, price range) are off-chain and are not read; an escrow transaction that is not a
   fill, funding or withdrawal is reported as an error.
 - Perps collateral (any pooled token) is treated as disposed at close for what comes back; network fees are small

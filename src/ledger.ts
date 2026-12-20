@@ -28,10 +28,19 @@ for (const [addr, label] of Object.entries(own)) ledger.upsertWallet(addr, label
 const escrows: Record<string, { parent: string; inputMint: string }> = {};
 function addEscrows(): number {
   let added = 0;
+  // already-registered escrows first (kept even if a reclassify cleared dca_orders), with their existing labels
+  for (const e of ledger.escrowWallets()) {
+    if (escrows[e.address] || !own[e.parent]) continue;
+    escrows[e.address] = { parent: e.parent, inputMint: e.inputMint ?? USDC_MINT };
+    own[e.address] = e.label;
+    added++;
+  }
   for (const [order, o] of ledger.dcaOrders()) {
     if (escrows[order] || !own[o.wallet]) continue;
     const parentLabel = own[o.wallet]!;
-    const n = Object.values(escrows).filter((e) => e.parent === o.wallet).length + 1;
+    const used = new Set(Object.values(own));
+    let n = 1;
+    while (used.has(`${parentLabel}-ESC${n}`)) n++;
     const label = `${parentLabel}-ESC${n}`;
     escrows[order] = { parent: o.wallet, inputMint: o.inputMint };
     own[order] = label;

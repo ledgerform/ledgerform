@@ -52,8 +52,14 @@ export function classify(x: Extracted, ctx: Context): Classification {
     const tokenOut = x.movements.filter((m) => m.mint !== NATIVE_SOL && m.delta < 0n);
     const tokenIn = x.movements.filter((m) => m.mint !== NATIVE_SOL && m.delta > 0n);
     const toOwn = outs.filter((t) => isOwn(t.to)), fromOwn = ins.filter((t) => isOwn(t.from));
-    const outputToParent = x.transfers.some((t) => t.to === esc.parent && t.mint !== esc.inputMint && !(t.from in (ctx.escrows ?? {})));
-    if (tokenOut.length && !toOwn.length && (tokenIn.length || outputToParent))
+    // output reaching the wallet straight from the venue, or unwrapped from this escrow
+    const outputToParent = x.transfers.some((t) => t.to === esc.parent && t.mint !== esc.inputMint && (t.from === w || !(t.from in (ctx.escrows ?? {}))));
+    // output arriving in the escrow (e.g. wSOL from the venue), even if it is unwrapped to the wallet in the same transaction
+    const outputIn = ins.some((t) => t.mint !== esc.inputMint && !isOwn(t.from));
+    // the INPUT going back to an own wallet is a return; the OUTPUT going to the wallet is part of a fill
+    const inputToOwn = toOwn.some((t) => t.mint === esc.inputMint);
+    const inputToMarket = outs.some((t) => t.mint === esc.inputMint && !isOwn(t.to));
+    if (tokenOut.length && inputToMarket && !inputToOwn && (tokenIn.length || outputToParent || outputIn))
       return res("dca_fill", `escrow ${short(w)}: input swapped${outputToParent ? ", output to wallet" : ", output kept in escrow"}`, progs,
         { counterpartyLabel: "Jupiter Recurring fill" });
     if (toOwn.length) return res("escrow_return", `escrow ${short(w)} → own wallet ${ctx.own[toOwn[0]!.to] ?? short(toOwn[0]!.to)}`, progs, { counterparty: toOwn[0]!.to });
@@ -83,8 +89,11 @@ export function classify(x: Extracted, ctx: Context): Classification {
   // 3. Jupiter Recurring (DCA): a co-signer from config, or a transfer to/from a known order account.
   const recSigner = x.signers.find((s) => ctx.recurringSigners.includes(s));
   const orderIn = ins.find((t) => ctx.dcaOrders.has(t.from));
-  const orderOut = outs.find((t) => ctx.dcaOrders.has(t.to));
-  if (recSigner || orderIn || orderOut) {
+  // a transfer to a known order account, or to a synced escrow sub-account (so a reclassify can always re-learn it)
+  const orderOut = outs.find((t) => ctx.dcaOrders.has(t.to) || !!ctx.escrows?.[t.to]);
+  // a transaction co-signed by one of THIS wallet's synced escrows (fills via the aggregator, escrow account closes)
+  const escSigner = x.signers.find((s) => ctx.escrows?.[s]?.parent === w);
+  if (recSigner || orderIn || orderOut || escSigner) {
     const used = recSigner ? [recSigner] : [];
     // value coming back from a SYNCED escrow is an own-account transfer: the fill itself is recorded on the escrow
     if (orderIn && ctx.escrows?.[orderIn.from])
@@ -104,6 +113,9 @@ export function classify(x: Extracted, ctx: Context): Classification {
     // output delivered straight to the wallet during a fill of a SYNCED escrow: part of that fill, recorded there
     if (x.transfers.some((t) => ctx.escrows?.[t.from] || ctx.escrows?.[t.to]))
       return res("dca_withdraw", "output of a synced DCA escrow fill (recorded on the escrow)", used, { counterpartyLabel: "Jupiter Recurring order" });
+    // escrow-signed, nothing transferred, only SOL coming in: an escrow token account closed, rent back to the wallet
+    if (escSigner && !x.walletSigned && !tokenMoves.length && solNet > 0n)
+      return res("dca_withdraw", `escrow ${short(escSigner)} account closed; rent back`, used, { counterparty: escSigner, counterpartyLabel: "Jupiter Recurring order" });
     const gotSol = solNet > 0n || net(WSOL_MINT) > 0n;
     if (!x.walletSigned && gotSol) return res("dca_fill", `Jupiter Recurring co-signer ${short(recSigner ?? "")}, SOL received`, used, { counterpartyLabel: "Jupiter Recurring" });
     return res("unknown", "Jupiter Recurring signer present, pattern not mapped", used, { notes: "review: recurring pattern" });
