@@ -128,6 +128,18 @@ export function classify(x: Extracted, ctx: Context): Classification {
     return res("swap", "Jupiter aggregator, wallet signed", [PROGRAMS.jupiterAggregator, ...venues], { notes: legs });
   }
 
+  // 4b. DFlow aggregator swap signed by this wallet: one asset given, another received (the wallet's net movements).
+  if (x.programs.includes(PROGRAMS.dflowAggregator) && x.walletSigned) {
+    const used = [PROGRAMS.dflowAggregator];
+    const gave = x.movements.filter((m) => m.delta < 0n && !(m.mint === NATIVE_SOL && x.feePayer === w && m.delta === -x.feeLamports));
+    const got = x.movements.filter((m) => m.delta > 0n);
+    if (!gave.length || !got.length || gave.some((g) => got.some((r) => r.mint === g.mint)))
+      return res("unknown", "DFlow aggregator, not a two-sided swap", used, { notes: "review: DFlow transaction" });
+    const legs = x.movements.map((m) => `${m.mint === NATIVE_SOL ? "SOL" : short(m.mint)} ${m.delta > 0n ? "+" : ""}${m.delta}`).join(", ");
+    const venues = x.programs.filter((p) => !Object.values(PROGRAMS).includes(p as never));
+    return res("swap", "DFlow aggregator, wallet signed", [...used, ...venues], { notes: legs });
+  }
+
   // 5. Between the owner's own wallets: never a disposal.
   const ownOther = [...ins.map((t) => t.from), ...outs.map((t) => t.to)].find((a) => a in ctx.own && a !== w);
   if (ownOther) return res("internal_transfer", `transfer with own wallet ${ctx.own[ownOther]}`, [PROGRAMS.system], { counterparty: ownOther, counterpartyLabel: ctx.own[ownOther] ?? null });

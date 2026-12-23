@@ -14,6 +14,7 @@ export const PROGRAMS = {
   token: "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
   token2022: "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
   jupiterAggregator: "JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4",
+  dflowAggregator: "DF1ow4tspfHX9JwWJsAb9epbkA8hmpSEAtxXy1V27QBH",
   jupiterPerps: "PERPHjGBqRHArX4DySjwM6UJHiR3sWAatqfdBS2qQJu",
 } as const;
 

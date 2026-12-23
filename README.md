@@ -111,7 +111,8 @@ network access or Xero connection is needed. Covered:
 ## Limits
 
 - Solana only; SOL, wSOL and USDC pooled from chain data. Assets held on other chains (e.g. POL) can be pooled from
-  manual entries (`acquisition`, `disposal` with proceeds, linked `swap_out`/`swap_in`); their chains are not read. Jupiter Perps and Jupiter Recurring patterns are recognised;
+  manual entries (`acquisition`, `disposal` with proceeds, linked `swap_out`/`swap_in`); their chains are not read. Jupiter Perps and Jupiter Recurring patterns are recognised,
+  as are wallet-signed swaps routed through the Jupiter or DFlow aggregators;
   other protocols show up as `unknown` for review.
 - Jupiter Recurring (DCA) orders: the order's escrow is synced as a sub-account of its wallet, so each fill is a dated
   disposal of the input and acquisition of the output; funding, withdrawals and cancels are own-account transfers.
