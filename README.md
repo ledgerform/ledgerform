@@ -197,11 +197,11 @@ someone else, such as an exchange, rather than in one of your wallets).
 |---|---|---|
 | `id` | yes | any text, unique (e.g. `"buy-1"`) |
 | `owner` | yes | `"personal"` (individuals only) |
-| `kind` | yes | `acquisition` (bought), `disposal` (sold or spent, with its value), `sale_gbp` (sold for pounds: the pounds go to personal funds), `swap_out` / `swap_in` (the two legs of a swap on another chain, sharing a `reference`), `other` (e.g. an exchange fee paid in a coin, valued at the market price) |
+| `kind` | yes | `acquisition` (bought), `disposal` (sold or spent, with its value), `sale_gbp` (sold for pounds: the pounds go to personal funds), `swap_out` / `swap_in` (the two legs of a swap on another chain, sharing a `reference`), `fee` or `other` (a fee: paid in a coin it is a small disposal at the market price; paid in pounds, asset `"GBP"`, it is recorded but is not a cryptoasset event) |
 | `ts` | yes | when, as whole Unix seconds (e.g. `1790000000`) |
 | `asset` | yes | the coin, e.g. `"SOL"`, `"USDC"`, `"POL"` |
 | `amount` | yes | a string; positive for coins received, negative for coins given (e.g. `"2"`, `"-1.5"`) |
-| `cost_gbp` | for `acquisition`, `swap_in` | what the coins cost, in pounds, as a string (e.g. `"150.00"`) |
+| `cost_gbp` | for `acquisition`, `swap_in` | what the coins cost, in pounds, as a string (e.g. `"150.00"`); leave out, or `null`, where it does not apply |
 | `consideration_gbp` | for `disposal`, `sale_gbp`, `swap_out` | what was received, in pounds, as a string |
 | `location` | yes | where the coins were (e.g. `"Example Exchange"`) |
 | `reference` | for `swap_out`, `swap_in` | the same text on both legs |

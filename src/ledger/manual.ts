@@ -2,7 +2,7 @@
 // together or not at all. The format is in the README ("Manual entries") and config/manual-entries.example.json.
 import type { Ledger, ManualEntry } from "./db.js";
 
-export const MANUAL_KINDS = ["acquisition", "disposal", "sale_gbp", "swap_out", "swap_in", "other"] as const;
+export const MANUAL_KINDS = ["acquisition", "disposal", "sale_gbp", "swap_out", "swap_in", "fee", "other"] as const;
 const DECIMAL = /^-?\d+(\.\d+)?$/;
 
 /** The problems with one entry (empty: none). */
@@ -23,10 +23,11 @@ function problems(e: Record<string, unknown>): string[] {
     if ((e.kind === "acquisition" || e.kind === "swap_in") && n < 0) out.push(`"amount" must be positive for ${String(e.kind)} (coins received)`);
     if ((e.kind === "disposal" || e.kind === "sale_gbp" || e.kind === "swap_out") && n > 0) out.push(`"amount" must be negative for ${String(e.kind)} (coins given)`);
   }
-  for (const k of ["cost_gbp", "consideration_gbp", "fee_gbp"]) if (e[k] !== undefined && (typeof e[k] !== "string" || !DECIMAL.test(e[k] as string) || Number(e[k]) < 0))
+  // a pound value may be left out, or null where it does not apply
+  for (const k of ["cost_gbp", "consideration_gbp", "fee_gbp"]) if (e[k] !== undefined && e[k] !== null && (typeof e[k] !== "string" || !DECIMAL.test(e[k] as string) || Number(e[k]) < 0))
     out.push(`"${k}" must be pounds written as a string (e.g. "150.00")`);
-  if ((e.kind === "acquisition" || e.kind === "swap_in") && e.cost_gbp === undefined) out.push(`"cost_gbp" is needed for ${String(e.kind)} (what the coins cost, in pounds)`);
-  if ((e.kind === "disposal" || e.kind === "sale_gbp" || e.kind === "swap_out") && e.consideration_gbp === undefined)
+  if ((e.kind === "acquisition" || e.kind === "swap_in") && (e.cost_gbp === undefined || e.cost_gbp === null)) out.push(`"cost_gbp" is needed for ${String(e.kind)} (what the coins cost, in pounds)`);
+  if ((e.kind === "disposal" || e.kind === "sale_gbp" || e.kind === "swap_out") && (e.consideration_gbp === undefined || e.consideration_gbp === null))
     out.push(`"consideration_gbp" is needed for ${String(e.kind)} (what was received, in pounds)`);
   if ((e.kind === "swap_out" || e.kind === "swap_in") && !str("reference")) out.push(`"reference" is needed for ${String(e.kind)} (the same text on both legs of the swap)`);
   if (!str("location")) out.push(`"location" is missing (where the coins were, e.g. "Example Exchange")`);

@@ -118,3 +118,9 @@ test("the example manual entries file is accepted as it stands (its comment line
   const ex = JSON.parse(fs.readFileSync(path.join(ROOT, "config", "manual-entries.example.json"), "utf8"));
   assert.deepEqual(addManualEntries(db, ex), ["buy-1", "sell-1"]);
 });
+
+test("manual entries: a fee (e.g. a card fee paid in pounds) and null for a pound value that does not apply are accepted", () => {
+  const db = new Ledger(":memory:");
+  assert.deepEqual(addManualEntries(db, [entry({ id: "card-fee", kind: "fee", asset: "GBP", amount: "-1.99", cost_gbp: null, consideration_gbp: null, fee_gbp: "1.99" }),
+    entry({ id: "coin-fee", kind: "fee", asset: "USDC", amount: "-0.5", cost_gbp: null })]), ["card-fee", "coin-fee"]);
+});
