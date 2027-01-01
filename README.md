@@ -45,7 +45,9 @@ Solana (public RPC, read-only)
   writes every journal again as a new draft.
 - **Changed check.** A dry run compares every journal already in Xero with the current build and reports
   differences. `--commit --adjust "reason"` adds one dated correcting draft instead of editing anything; it is refused
-  while any event is held, and never reverses part of an earlier correction.
+  while any event is held, and never reverses part of an earlier correction. A sale-at-open journal waits ("needs a
+  correction first") while its trade's close is already in Xero as booked before the sale-at-open treatment, until
+  that close plus the corrections naming it equals the current build.
 - **Individuals only.** Each wallet and manual entry has an owner. Only `personal` is accepted; anything marked
   `business:<entity>` stops the pooling with an error that says why.
 - **Your secrets stay outside the repo.** Xero credentials and tokens live in `~/.ledgerform/` (mode 600).
@@ -79,12 +81,17 @@ Xero:
 |---|---|
 | Purchase from your own money (manual entry) | Dr token holdings at cost, Cr suspense (funds introduced) |
 | Swap (a disposal) | Dr token received at market value, Cr token given at pooled cost, gain/loss balances |
+| Perps open paid in another coin (the program swaps it into the collateral coin) | the coin paid in is sold at the open, for the market value of the collateral received after the swap fee; that collateral joins the pool at the same value (accountant to confirm) |
 | Perps close (full or partial) | Cr the position's collateral released, at pooled cost; Dr tokens received at market value; gain/loss balances |
 | Network / exchange fee paid in tokens | small disposal at market value; cost booked to gain/loss |
 | Asset swapped on another chain (manual `swap_out` + `swap_in` sharing a `reference`) | one journal: Dr token in at value, Cr token out at pooled cost, gain/loss balances |
 | DCA order fill (inside the order's escrow) | like a swap: Dr output token at value, Cr input token at pooled cost, gain/loss balances |
 | Sponsored swap (a sponsor lends the wallet SOL, the wallet swaps, then repays the sponsor) | one journal on the swap: the loan and its repayment are not disposals; the sponsor's fee is a small SOL disposal and a cost of the swap; rent returned in the repayment is added to the swap's proceeds (adviser to confirm) |
 | Transfers between own wallets, exchange deposits, collateral posted, TP/SL rents, limit place/cancel, DCA escrow funding/withdrawal | no journal (not disposals) |
+
+Same-day rule: all of a day's disposals of a token are matched together, as HMRC requires; the day's result is then
+shared back to each disposal by quantity for its cost and by its own proceeds for its proceeds, so each disposal keeps
+what it received and agrees with its own journal.
 
 Holdings are carried at pooled cost per token, so the holdings accounts equal the Section 104 pool cost
 (within line rounding).
@@ -119,7 +126,9 @@ transaction; an unknown transaction that moved a pooled coin; an unrecognised DC
 without both an input and an output; a sponsored loan or repayment whose swap is missing; a manual entry without its
 cost, its proceeds or the reference linking a swap's two legs; a perps transaction whose events cannot be read, a
 position another wallet owns, a payout that does not add up, or order money that does not all come back (these hold
-SOL, USDC and every coin the wallet has posted as collateral or order money). A coin the engine does not pool moving on its own, and
+SOL, USDC and every coin the wallet has posted as collateral or order money); at a sale at open, SOL leaving the wallet
+beyond the swap that is not the rent of accounts the transaction created, or collateral swapped into a coin the
+engine does not pool. A coin the engine does not pool moving on its own, and
 an unknown transaction that moved nothing of the pooled coins, are listed as **warnings** (spam, airdrops). Every run also
 checks pooled quantity per token against everything owned (wallet balances, custodial lots, amounts in positions,
 requests and DCA escrow), within dust tolerance; a mismatch is an error.

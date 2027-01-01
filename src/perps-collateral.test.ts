@@ -22,11 +22,12 @@ const depositSol = tx({ signature: "FakeDepSol11111", type: "deposit_from_exchan
   legs: [{ symbol: "SOL", deltaRaw: 1_000_000_000n, gbp: 44 }] });
 const near = (a: number, b: number, eps = 1e-9) => assert.ok(Math.abs(a - b) < eps, `${a} != ${b}`);
 
-// USDC posted as collateral (pre-swap open), TP/SL rent, close paid out in SOL, rent refund afterwards
+// USDC posted directly as collateral (a short with USDC collateral: no swap at the open), TP/SL rent, close paid out
+// in SOL, rent refund afterwards. (A swap at the open is a sale at the open instead: sale-at-open.test.ts.)
 const usdcTrade: TxRow[] = [
   depositUsdc,
   tx({ signature: "FakeOpenUsdc111", type: "perps_open", legs: [{ symbol: "USDC", deltaRaw: -20_000_000n, gbp: -15.6 }, { symbol: "SOL", deltaRaw: -5000n, gbp: 0 }],
-    ...pev({ name: "PoolSwapEvent", f: {} }, inc({ pos: "PosU", sizeAfter: 40_000_000, sizeDelta: 40_000_000 })) }),
+    ...pev(inc({ pos: "PosU", side: 2, collCustody: USDC_CUSTODY, sizeAfter: 40_000_000, sizeDelta: 40_000_000 })) }),
   tx({ signature: "FakeTpsl1111111", type: "perps_tpsl", blockTime: 1797600100, legs: [{ symbol: "SOL", deltaRaw: -2_005_000n, gbp: -0.09 }], ...pev(tpsl("PosU", "ReqU")) }),
   tx({ signature: "FakeClose111111", type: "perps_close", blockTime: 1797602000, legs: [{ symbol: "SOL", deltaRaw: 382_995_000n, gbp: 16.85 }], ...pev(full("PosU"), closeReq("ReqU", 0, true)) }),
 ];

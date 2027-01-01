@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 import { DB_FILE, runPool } from "./pool.js";
 import { INDIVIDUALS_NOTICE } from "./notice.js";
 import { checkOrg, getToken, loadEnv, validation, XeroClient } from "./xero/client.js";
-import { type Acct, type AdjInXero, buildEventJournals, type DemoLine, diffJournal, type DiffRow, type EvJournal, planXero, reportLines, xeroHeld } from "./xero/event-journals.js";
+import { type Acct, type AdjInXero, buildEventJournals, type DemoLine, diffJournal, type DiffRow, type EvJournal, planXero, reportLines, waitingForCorrection, xeroHeld } from "./xero/event-journals.js";
 
 // The ONLY organisations this tool may write to. Keep it to Xero demo/test organisations.
 export const ALLOW = [{ name: "Demo Company (UK)", demo: true }] as const;
@@ -77,22 +77,11 @@ async function main(): Promise<number> {
   console.log(`Mapping: SOL holdings ${code.SOL_HOLD ?? "MISSING (create SOLHT)"}, USDC holdings ${code.USDC_HOLD ?? "MISSING (create USDCHT)"}, gain/loss ${code.GAINLOSS ?? "MISSING (create SOLGT)"}, personal funds ${code.FUNDING ?? "MISSING"}; tracking "${TRACKING.name}" ${cat ? JSON.stringify(cat.Options.map((o: { Name: string }) => o.Name)) : "MISSING"}`);
   if (!code.FUNDING) { console.log("ABORT: no suspense account"); return 2; }
 
-  console.log("\ndate        ref                         kind                   wallet     lines  debits £   gain/loss £  state");
-  const todo: EvJournal[] = [];
-  for (const j of journals) {
-    const deb = j.lines.filter((l) => l.pence > 0).reduce((s, l) => s + l.pence, 0);
-    const st = existing.has(j.ref) ? "exists - skip" : "new";
-    console.log(`${j.date}  ${j.ref.padEnd(26)}  ${j.kind.padEnd(21)}  ${j.wallet.padEnd(9)}  ${String(j.lines.length).padStart(5)}  ${gbp(deb).padStart(8)}  ${gbp(-j.gainPence).padStart(11)}  ${st}`);
-    if (!existing.has(j.ref)) todo.push(j);
-  }
-  const tot = (a: Acct) => journals.flatMap((j) => j.lines).filter((l) => l.acct === a).reduce((s, l) => s + l.pence, 0);
-  console.log(`Totals over all journals: SOL holdings ${gbp(tot("SOL_HOLD"))}, USDC holdings ${gbp(tot("USDC_HOLD"))}, gain/loss ${gbp(tot("GAINLOSS"))} (Dr+ = loss), personal funds ${gbp(tot("FUNDING"))}`);
-  for (const pl of pool.pools) console.log(`  pool ${pl.token}: cost £${pl.cost.toFixed(2)} (holdings account should equal this, within line rounding)`);
-  console.log(`To create: ${todo.length}; already in Xero: ${journals.length - todo.length}`);
-
-  // "changed" check: existing journals vs the current build, per account + tracking option
+  // "changed" check: existing journals vs the current build, per account + tracking option. The lines read here are
+  // kept: they decide whether a sale-at-open journal may be written (below)
   const changed: { ref: string; rows: DiffRow[] }[] = [];
   const adj: AdjInXero[] = [];
+  const xeroLines = new Map<string, DemoLine[]>();
   const haveCodes = (["SOL_HOLD", "USDC_HOLD", "GAINLOSS", "FUNDING"] as Acct[]).every((a) => code[a]);
   if (haveCodes) {
     const demoLines = async (id: string): Promise<DemoLine[]> => {
@@ -103,20 +92,46 @@ async function main(): Promise<number> {
     for (const j of journals) {
       const id = existing.get(j.ref);
       if (!id) continue;
-      const rows = diffJournal(j, await demoLines(id), code as Record<Acct, string>);
+      const lines = await demoLines(id);
+      xeroLines.set(j.ref, lines);
+      const rows = diffJournal(j, lines, code as Record<Acct, string>);
       if (rows.length) changed.push({ ref: j.ref, rows });
     }
-    for (const [ref, id] of existing) if (ref.startsWith("[SOLX-ADJ-")) adj.push({ ref, narration: narration.get(ref) ?? "", lines: await demoLines(id) });
+    for (const [ref, id] of existing) if (ref.startsWith("[SOLX-ADJ-")) {
+      const lines = await demoLines(id);
+      xeroLines.set(ref, lines);
+      adj.push({ ref, narration: narration.get(ref) ?? "", lines });
+    }
     for (const c of changed) console.log(`CHANGED ${c.ref}: ${c.rows.map((r) => `${code[r.acct]}/${r.option} Demo ${gbp(r.have)} -> build ${gbp(r.want)}`).join("; ")}`);
   }
+  // a sale-at-open journal whose trade's close is already in Xero waits ("needs a correction first") until that close,
+  // plus the corrections naming it, equals the build for every account and wallet (a journal whose lines were not
+  // read, e.g. accounts missing, keeps it waiting)
+  const waiting = waitingForCorrection({ events: pool.events, sales: pool.perpsSalesAtOpen, closes: pool.perpsCloses, journals,
+    xero: [...existing.keys()].map((ref) => ({ ref, status: "ACTIVE", narration: narration.get(ref) ?? "", lines: xeroLines.get(ref) ?? null })),
+    codes: haveCodes ? code as Record<Acct, string> : null });
+  const waits = new Set(waiting.map((w) => w.ref));
+
+  console.log("\ndate        ref                         kind                   wallet     lines  debits £   gain/loss £  state");
+  const todo: EvJournal[] = [];
+  for (const j of journals) {
+    const deb = j.lines.filter((l) => l.pence > 0).reduce((s, l) => s + l.pence, 0);
+    const st = existing.has(j.ref) ? "exists - skip" : waits.has(j.ref) ? "waiting - needs a correction first" : "new";
+    console.log(`${j.date}  ${j.ref.padEnd(26)}  ${j.kind.padEnd(21)}  ${j.wallet.padEnd(9)}  ${String(j.lines.length).padStart(5)}  ${gbp(deb).padStart(8)}  ${gbp(-j.gainPence).padStart(11)}  ${st}`);
+    if (!existing.has(j.ref) && !waits.has(j.ref)) todo.push(j);
+  }
+  const tot = (a: Acct) => journals.flatMap((j) => j.lines).filter((l) => l.acct === a).reduce((s, l) => s + l.pence, 0);
+  console.log(`Totals over all journals: SOL holdings ${gbp(tot("SOL_HOLD"))}, USDC holdings ${gbp(tot("USDC_HOLD"))}, gain/loss ${gbp(tot("GAINLOSS"))} (Dr+ = loss), personal funds ${gbp(tot("FUNDING"))}`);
+  for (const pl of pool.pools) console.log(`  pool ${pl.token}: cost £${pl.cost.toFixed(2)} (holdings account should equal this, within line rounding)`);
+  console.log(`To create: ${todo.length}; already in Xero: ${journals.length - todo.length - waiting.length}${waiting.length ? `; waiting (needs a correction first): ${waiting.length}` : ""}`);
   const adjusting = commit && process.argv.includes("--adjust");
   const reasonArg = process.argv[process.argv.indexOf("--adjust") + 1] ?? "";
-  const plan = planXero({ journals, existingRefs: new Set(existing.keys()), changed, adj, held, codes: code as Record<Acct, string>, adjust: adjusting,
+  const plan = planXero({ journals, existingRefs: new Set(existing.keys()), changed, adj, held, waiting, codes: code as Record<Acct, string>, adjust: adjusting,
     today: new Date().toLocaleDateString("en-CA", { timeZone: "Europe/London" }),
     reason: reasonArg.startsWith("--") || !reasonArg ? "amounts changed after posting" : reasonArg });
-  for (const l of reportLines({ plan, held, provisional: pool.provisional, haveCodes })) console.log(l);
+  for (const l of reportLines({ plan, held, waiting, provisional: pool.provisional, haveCodes })) console.log(l);
   if (!commit) { console.log("Dry run only. Re-run with --commit to create DRAFT journals."); return 0; }
-  let skippedExisting = journals.length - todo.length;
+  let skippedExisting = journals.length - todo.length - waiting.length;
   if (adjusting) {
     // refused (anything held / incomplete / IN XERO, NOW HELD, or it would reverse an existing ADJ): nothing is written
     if (!haveCodes) { console.log("REFUSED: --adjust without the accounts in Xero; nothing written."); return 1; }

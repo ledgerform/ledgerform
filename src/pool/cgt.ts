@@ -1,7 +1,8 @@
 // UK CGT share-matching for cryptoassets held by an individual (HMRC CRYPTO22200 onwards; TCGA 1992 s104/s105/s106A).
 // Pure: no I/O. Per token: 1) same-day rule, 2) 30-day ("bed and breakfast") rule, earliest acquisition first,
 // 3) Section 104 pool at average cost. Quantities are integer base units; GBP stays unrounded until output.
-// Same-day acquisitions are treated as one acquisition and same-day disposals as one disposal (s105).
+// Same-day acquisitions are treated as one acquisition and same-day disposals as one disposal (s105); the day's result is
+// shared back to each disposal by quantity for cost and by its own proceeds for proceeds.
 
 /** Pooled cryptoassets. POL comes only from manual entries (another chain); it never moves on Solana. */
 export type Token = "SOL" | "USDC" | "POL";
@@ -75,14 +76,17 @@ export function matchToken(token: Token, acqs: Acq[], disps: Disp[]): Result {
     }
   }
 
-  // Allocate day matches back to individual disposals by quantity share.
+  // Allocate day matches back to individual disposals (see below).
   const rows: MatchRow[] = [];
   for (const d of order) {
     const b = days.get(d)!;
     for (const m of dayMatches.get(d) ?? []) {
       for (const x of b.disps) {
-        const share = x.qty / b.dq;
-        const proceeds = m.proceeds * share, cost = m.cost * share;
+        // cost by quantity share; proceeds by the disposal's OWN share of the day's proceeds, so every disposal keeps
+        // exactly what it received and agrees with its own journal (the day's totals are unchanged). A day whose
+        // proceeds add up to nothing or less falls back to quantity share.
+        const share = x.qty / b.dq, pShare = b.dp > 0 ? x.proceeds / b.dp : share;
+        const proceeds = m.proceeds * pShare, cost = m.cost * share;
         rows.push({ dispId: x.id, eventId: x.eventId, token, date: d, qty: m.qty * share, proceeds, cost, gain: proceeds - cost, rule: m.rule, acqDate: m.acqDate });
       }
     }

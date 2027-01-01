@@ -7,8 +7,10 @@ import { fileURLToPath } from "node:url";
 import { matchAll, type MatchRow, type Token } from "./pool/cgt.js";
 import { buildEvents, DECIMALS, type Event, type ManualRow, PERPS_FLAG, type PriceAt, type TxRow, ukDate } from "./pool/events.js";
 import { heldEvents, provisionalReason } from "./pool/held.js";
+import { SALE_AT_OPEN_FLAG, type SaleAtOpen } from "./pool/perps.js";
 import { priceLookup, readManual, readTxs } from "./pool/read.js";
 import { stockPerpsLabels } from "./ledger/config.js";
+import { buildEventJournals } from "./xero/event-journals.js";
 import { INDIVIDUALS_NOTICE } from "./notice.js";
 import { readAccepted } from "./ledger/accepted.js";
 
@@ -74,7 +76,7 @@ export function explainMismatch(events: Event[], check: { token: Token; diff: nu
 /** Pools from ledger inputs (pure). `held` = events held while something is incomplete; `provisional` = why the totals
  *  are provisional, or null when nothing is incomplete. */
 export function poolFrom(txs: TxRow[], manual: ManualRow[], priceAt: PriceAt, opts: { stockPerps?: Set<string>; accepted?: Map<string, string>; acceptedWarning?: string | null } = {}) {
-  const { events, warnings, errors, errorEvents, holdings, stockPerps, perpsCloses, perpsOpen, perpsNotes, accepted } = buildEvents(txs, manual, priceAt, opts);
+  const { events, warnings, errors, errorEvents, holdings, stockPerps, perpsCloses, perpsOpen, perpsNotes, perpsSalesAtOpen, accepted } = buildEvents(txs, manual, priceAt, opts);
   const res = matchAll(events.flatMap((e) => e.acqs), events.flatMap((e) => e.disps));
   const held = heldEvents(events);
   // ERRORs not tied to a held event: these refuse a --commit (an ERROR tied to a held event only holds that event)
@@ -89,7 +91,7 @@ export function poolFrom(txs: TxRow[], manual: ManualRow[], priceAt: PriceAt, op
     if (left !== 0) untiedErrors.push(msg);
   }
   const pnl = walletPnl(events, res.rows, stockPerps);
-  return { events, rows: res.rows, pools: res.pools, warnings: [...(opts.acceptedWarning ? [opts.acceptedWarning] : []), ...warnings, ...res.warnings], errors, untiedErrors, check, explain, stockPerps, pnl, held, perpsCloses, perpsOpen, perpsNotes, accepted,
+  return { events, rows: res.rows, pools: res.pools, warnings: [...(opts.acceptedWarning ? [opts.acceptedWarning] : []), ...warnings, ...res.warnings], errors, untiedErrors, check, explain, stockPerps, pnl, held, perpsCloses, perpsOpen, perpsNotes, perpsSalesAtOpen, accepted,
     provisional: provisionalReason(events, held) };
 }
 
@@ -165,9 +167,52 @@ export function renderReport(r: PoolResult, stamp: string): { md: string; csv: s
       ? [...r.perpsOpen.map((o) => `- ${o.position.slice(0, 4)}…${o.position.slice(-4)} (${o.wallet}) trade ${o.trade}: ${o.posted} posted since ${o.since}, last seen in ${o.lastSig.slice(0, 8)}: ${o.status}`),
         ...r.perpsNotes.map((n) => `- ${n}`)]
       : ["- none"]));
-  const perpsCsv = ["date,wallet,signature,position,trade,market,side,collateral_coin,paid_in_coin,size_usd,entry_price,exit_price,fees_usd,result_before_fees_usd,result_after_fees_usd,full_close,note",
+  // trades whose coin paid in was exchanged at the open: three figures in GBP (the exchange, the trade after fees, the
+  // total), each in whole pence, the total being the sum of the two pence figures shown, so they always add up. Each
+  // figure is the gain or loss of the events' own journals (an event with no journal: its CGT rows), so the report, the
+  // CSV and the journals agree
+  const tradeKey = (position: string, trade: number) => `${position}|${trade}`;
+  const pence = (x: number) => Math.sign(x) * Math.round(Math.abs(x) * 100);
+  const gbp = (p: number) => (p / 100).toFixed(2);
+  const gainOf = (pred: (m: MatchRow) => boolean) => rows.filter(pred).reduce((sm, m) => sm + m.gain, 0);
+  const jPence = new Map(buildEventJournals(events, rows).map((j) => [j.eventId, j.gainPence]));
+  const eventPence = (id: string) => jPence.get(id) ?? pence(gainOf((m) => m.eventId === id));
+  const swapTrades = new Map<string, { first: SaleAtOpen; sold: string[]; salePence: number }>();
+  for (const s of r.perpsSalesAtOpen) {
+    const k = tradeKey(s.position, s.trade), t = swapTrades.get(k) ?? { first: s, sold: [], salePence: 0 };
+    t.sold.push(`${s.sold} for ${s.bought}`);
+    t.salePence += eventPence(s.eventId);
+    swapTrades.set(k, t);
+  }
+  const fullClose = new Map<string, string>();
+  for (const c of r.perpsCloses) if (c.full) fullClose.set(tradeKey(c.position, c.trade), c.eventId);
+  /** the trade's own result after fees (all its closes, partial ones included), or null while it is still open */
+  const tradePence = (k: string) => {
+    if (!fullClose.has(k)) return null;
+    const ids = new Set(r.perpsCloses.filter((c) => tradeKey(c.position, c.trade) === k).map((c) => c.eventId));
+    return [...ids].reduce((sm, id) => sm + eventPence(id), 0);
+  };
+  md.push("", `## Perps trades where the coin paid in was exchanged at the open (${SALE_AT_OPEN_FLAG.replace("sale at open: ", "")})`, "",
+    "When these trades were opened, the coin paid in was exchanged for a different coin, which the trade then held as security (collateral).",
+    "That exchange is treated as a sale of the coin paid in, at the value of the coin received (accountant to confirm).",
+    "Each trade shows, in GBP: the gain or loss on that exchange, the gain or loss on the trade itself after its fees, and the two added together.", "",
+    "| Date opened | Wallet | Position | Coin exchanged at the open | Gain or loss on that exchange £ | Gain or loss on the trade, after fees £ | Total £ |", "|---|---|---|---|---:|---:|---:|",
+    ...(swapTrades.size ? [...swapTrades].map(([k, t]) => {
+      const tp = tradePence(k);
+      return `| ${t.first.date} | ${t.first.wallet} | ${t.first.position.slice(0, 4)}…${t.first.position.slice(-4)} | ${t.sold.join("; ")} | ${gbp(t.salePence)} | ${tp === null ? "still open" : gbp(tp)} | ${tp === null ? "still open" : gbp(t.salePence + tp)} |`;
+    }) : ["| - | | | none | | | |"]));
+  // the day's tax total (CGT rows: every disposal that day, all coins), for each day one of these trades opened or closed
+  const days = [...new Set([...r.perpsSalesAtOpen.map((s) => s.date), ...r.perpsCloses.filter((c) => swapTrades.has(tradeKey(c.position, c.trade))).map((c) => c.date)])].sort();
+  if (days.length) md.push("", ...days.map((d) => `- Tax total for ${d} (every disposal that day, all coins): £${gbp(pence(gainOf((m) => m.date === d)))}`));
+  // on the close that ends such a trade, the CSV carries the same three figures (blank on every other close)
+  const three = (c: PoolResult["perpsCloses"][number]) => {
+    const k = tradeKey(c.position, c.trade), t = swapTrades.get(k), tp = tradePence(k);
+    if (!t || tp === null || fullClose.get(k) !== c.eventId) return ["", "", "", ""];
+    return [gbp(t.salePence), gbp(tp), gbp(t.salePence + tp), SALE_AT_OPEN_FLAG];
+  };
+  const perpsCsv = ["date,wallet,signature,position,trade,market,side,collateral_coin,paid_in_coin,size_usd,entry_price,exit_price,fees_usd,result_before_fees_usd,result_after_fees_usd,full_close,note,coin_sale_at_open_gbp,perps_trade_after_fees_gbp,total_gbp,treatment",
     ...r.perpsCloses.map((c) => [c.date, c.wallet, c.signature, c.position, c.trade, csvSafe(c.market), c.side, csvSafe(c.collateralCoin), csvSafe(c.paidInCoin ?? ""), c.sizeUsd.toFixed(6), c.entryPrice.toFixed(6), c.exitPrice.toFixed(6),
-      c.feesUsd.toFixed(6), c.resultBeforeFeesUsd.toFixed(6), c.resultAfterFeesUsd.toFixed(6), c.full ? "yes" : "no", c.note].join(","))];
+      c.feesUsd.toFixed(6), c.resultBeforeFeesUsd.toFixed(6), c.resultAfterFeesUsd.toFixed(6), c.full ? "yes" : "no", c.note, ...three(c)].join(","))];
   md.push("", "## Pool vs holdings", "", ...check.map((c) => `- ${c.token}: pooled ${q(c.token, c.pooled)} vs held ${q(c.token, c.held)} - ${c.ok ? "OK" : "MISMATCH"}`));
   const inc = events.filter((e) => e.incomplete);
   md.push("", "## Incomplete: needs review (nothing booked; these and the events held with them get no Xero journal)", "",

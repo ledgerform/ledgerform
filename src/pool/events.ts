@@ -33,8 +33,8 @@
 import { type Acq, type Disp, type Token, TOKENS } from "./cgt.js";
 import type { SponsorLink } from "../ledger/classify.js";
 import type { PerpsEvent } from "../ledger/perps-events.js";
-import { big, closeShare, collateralCoinOf, DECREASES, decreaseSizes, INCREASES, marketOf, NEUTRAL, PERPS_FLAG, PERPS_TYPES, type PerpsClose, type PerpsOpen, pct, positionsOf,
-  type Req, REQUEST_CREATES, REQUEST_TIME_TOLERANCE_S, short, sideOf, tokenOfCoin, tokenOfMint, type Trade, usd } from "./perps.js";
+import { big, closeShare, coinOfCustody, collateralCoinOf, DECREASES, decreaseSizes, INCREASES, marketOf, NEUTRAL, PERPS_FLAG, PERPS_TYPES, type PerpsClose, type PerpsOpen, pct,
+  positionsOf, type Req, REQUEST_CREATES, REQUEST_TIME_TOLERANCE_S, SALE_AT_OPEN_FLAG, type SaleAtOpen, short, sideOf, tokenOfCoin, tokenOfMint, type Trade, usd } from "./perps.js";
 
 export interface TxRow {
   signature: string; wallet: string; label: string; type: string; blockTime: number; feeLamports: number; walletPaidFee: boolean;
@@ -87,6 +87,8 @@ export interface BuildResult {
   perpsOpen: PerpsOpen[];
   /** Listed in the report, not errors: requests made before our records, requests not yet filled or cancelled. */
   perpsNotes: string[];
+  /** Perps opens (or keeper fills) where the coin paid in was swapped into the collateral coin: that coin was sold then. */
+  perpsSalesAtOpen: SaleAtOpen[];
   /** Unknown transactions on the accepted list that moved nothing: listed as accepted, not warnings. */
   accepted: string[];
 }
@@ -106,6 +108,7 @@ export function buildEvents(txs: TxRow[], manual: ManualRow[], priceAt: PriceAt,
   const reqs = new Map<string, Req>();                // request key -> what it escrowed and whether it was filled/cancelled
   const perpsCloses: PerpsClose[] = [];
   const perpsNotes: string[] = [];                    // things listed in the report, not errors (e.g. requests made before our records)
+  const perpsSalesAtOpen: SaleAtOpen[] = [];          // opens where the coin paid in was sold for the collateral coin
   const tradeClose = new Map<Trade, Event>();         // a trade -> its (last) close event
   // account -> who paid its rent (an order placed on its own, or a trade); when the account closes, its lamports go back
   // to that payer, whichever transaction closes it (e.g. a token account a TP/SL created, closed later by the close)
@@ -633,6 +636,12 @@ export function buildEvents(txs: TxRow[], manual: ManualRow[], priceAt: PriceAt,
         const key = keys[0]!;
         let tr = trades.get(key);
         let problem: string | null = tr?.incomplete ? `position ${short(key)} is incomplete (${tr.incomplete})` : null;
+        // SALE AT OPEN (accountant to confirm): an open, or a keeper's fill of an order, whose pool swap turns the coin paid in
+        // into the position's collateral coin. The coin paid in is sold at that moment, at the market value of the coin
+        // received after the swap fee; that coin joins the pool at the same value and is what the position holds. One
+        // increase with one PoolSwapEvent is supported; anything else is an ERROR that holds.
+        const swaps = pe.filter((x) => /Swap/.test(x.name)), incs = pe.filter((x) => INCREASES.has(x.name));
+        let sale: { paid: Token; coll: Token; amountIn: number; after: number; fromOrder: boolean; byWallet: boolean } | null = null;
         for (const e of pe.filter((x) => INCREASES.has(x.name))) {
           if (problem) break;
           const after = big(e.f.sizeUsdAfter), dl = big(e.f.sizeUsd), before = after - dl;
@@ -649,6 +658,20 @@ export function buildEvents(txs: TxRow[], manual: ManualRow[], priceAt: PriceAt,
           tr.lastSig = tx.signature;
           tr.openFeesUsd += usd(e.f.feesUsd);
           tr.entryNum += usd(e.f.price) * usd(dl); tr.entryDen += usd(dl);
+          if (swaps.length) {
+            const s = swaps[0]!.f;
+            const paidCoin = coinOfCustody(String(s.inCustody), e), collCoin = collateralCoinOf(e, String(e.f.marketMint));
+            if (incs.length !== 1 || swaps.length !== 1 || swaps[0]!.name !== "PoolSwapEvent") { problem = `swap at the open not supported (${[...swaps, ...incs].map((x) => x.name).join(", ")})`; break; }
+            if (String(s.outCustody) !== String(e.f.collCustody)) { problem = "the swap at the open does not pay into the position's collateral custody"; break; }
+            const tColl = tokenOfCoin(collCoin), tPaid = tokenOfCoin(paidCoin);
+            // collateral in a coin we do not pool (BTC, ETH, USDT): held, with the trade, until we track that coin
+            if (!tColl) { problem = `collateral swapped into ${collCoin}, which we do not track yet (paid in ${paidCoin})`; break; }
+            if (!tPaid) { problem = `the coin paid in, ${paidCoin}, is not one we track`; break; }
+            const after = Number(big(s.tokensOutNet));
+            if (big(e.f.collTokens) !== BigInt(after)) { problem = `the swap gave ${units(tColl, after)} ${tColl} but the position took ${units(tColl, Number(big(e.f.collTokens)))} ${tColl}`; break; }
+            // a keeper's fill (IncreasePositionEvent): accounts created were paid by the keeper, not the wallet
+            sale = { paid: tPaid, coll: tColl, amountIn: Number(big(s.tokensIn)), after, fromOrder: false, byWallet: e.name === "InstantIncreasePositionEvent" };
+          }
           // a keeper fill of a request (limit or market order): the escrowed collateral moves into the position
           const rk = e.f.request ? String(e.f.request) : null;
           if (rk) {
@@ -664,7 +687,10 @@ export function buildEvents(txs: TxRow[], manual: ManualRow[], priceAt: PriceAt,
                 const h = r.held.get(t) ?? 0;
                 if (h < take) { problem = `order ${short(rk)} holds ${units(t, h)} ${t}, the fill takes ${units(t, take)} ${t}: its balance would go below zero`; break; }
                 r.held.set(t, h - take);
-                tr.posted.set(t, (tr.posted.get(t) ?? 0) + take);
+                if (sale) {                              // the order's money is what the swap at the fill sold
+                  if (t !== sale.paid || take !== sale.amountIn) { problem = `order ${short(rk)} gives ${units(t, take)} ${t} but the swap at the fill takes ${units(sale.paid, sale.amountIn)} ${sale.paid}`; break; }
+                  sale.fromOrder = true;
+                } else tr.posted.set(t, (tr.posted.get(t) ?? 0) + take);
               }
             }
           }
@@ -676,14 +702,42 @@ export function buildEvents(txs: TxRow[], manual: ManualRow[], priceAt: PriceAt,
         // orders placed inside this open (e.g. a TP/SL with it): their rent leaves with the trade's collateral
         for (const r of reqs.values()) if (r.sig === tx.signature && !r.resolved) { r.rentInTrade = true; r.trade ??= tr!; }
         // money coming back first returns what the orders closed here held (a filled order's rent); nothing else
+        const solBefore = delta.get("SOL") ?? 0;
         returnRent();
         settleClosed(closed);
+        const takenByOrders = solBefore - (delta.get("SOL") ?? 0);
         payFor({ order: null, trade: tr! });             // accounts this open created are the trade's
+        let saleNote = "";
+        if (sale) {
+          // SOL beyond the swap must be identified rent: the accounts this transaction created (paid by the wallet; on a
+          // keeper's fill, by the keeper) less any rent coming back that no order took. Nothing else; otherwise held.
+          const sum = (a?: [string, number][]) => (a ?? []).reduce((sm, [, l]) => sm + l, 0);
+          const rent = (sale.byWallet ? sum(tx.perps?.accounts?.created) : 0) - Math.max(0, sum(tx.perps?.accounts?.closed) - takenByOrders);
+          const swapSol = !sale.fromOrder && sale.paid === "SOL" ? sale.amountIn : 0;
+          const beyond = -(delta.get("SOL") ?? 0) - swapSol, paidOut = -(delta.get(sale.paid) ?? 0);
+          let sp: string | null = null;
+          if (!sale.fromOrder && sale.paid !== "SOL" && paidOut !== sale.amountIn)
+            sp = `swap amount in ${units(sale.paid, sale.amountIn)} ${sale.paid} does not match ${units(sale.paid, paidOut)} ${sale.paid} that left the wallet`;
+          else if (beyond !== rent) sp = `${units("SOL", beyond)} SOL left the wallet beyond the swap's ${units("SOL", swapSol)} SOL; the accounts it created hold ${units("SOL", rent)} SOL of rent`;
+          // the stored price: never a value read off a rent or fee line rounded to the penny (unitPrice would)
+          const p = sp ? null : priceAt(sale.coll, tx.blockTime);
+          if (!sp && !p) sp = `no GBP price within 10 minutes for ${sale.coll} (the coin received in the swap at the open)`;
+          if (sp) { markIncomplete(`sale at open: ${sp}`, [sale.paid, sale.coll, ...tr!.posted.keys()]); tr!.incomplete ??= sp; break; }
+          const value = units(sale.coll, sale.after) * p!.gbp;
+          ev.disps.push({ id: `${ev.id}:sale`, eventId: ev.id, token: sale.paid, ts: tx.blockTime, date: ev.date, qty: sale.amountIn, proceeds: value });
+          ev.acqs.push({ id: `${ev.id}:bought`, eventId: ev.id, token: sale.coll, ts: tx.blockTime, date: ev.date, qty: sale.after, cost: value });
+          // the position holds the coin received; the coin paid in is gone (sold), apart from any SOL rent
+          if (!sale.fromOrder) delta.set(sale.paid, (delta.get(sale.paid) ?? 0) + sale.amountIn);
+          delta.set(sale.coll, (delta.get(sale.coll) ?? 0) - sale.after);
+          const sold = `${units(sale.paid, sale.amountIn)} ${sale.paid}`, bought = `${units(sale.coll, sale.after)} ${sale.coll}`;
+          perpsSalesAtOpen.push({ eventId: ev.id, date: ev.date, wallet: tx.label, signature: tx.signature, position: key, trade: tr!.seq, sold, bought, soldCoin: sale.paid, proceedsGbp: value });
+          saleNote = `${sold} sold at the open for ${bought} (£${value.toFixed(2)}; ${SALE_AT_OPEN_FLAG}); `;
+        }
         const parts: string[] = [];
         for (const [t, raw] of delta) if (raw < 0) { tr!.posted.set(t, (tr!.posted.get(t) ?? 0) - raw); parts.push(`posted ${units(t, -raw)} ${t}`); }
         const wp = withdrawBack(tr!, pe, parts);
         if (wp) { markIncomplete(wp, [...tr!.posted.keys()]); tr!.incomplete ??= wp; break; }
-        ev.note = `collateral ${parts.join(", ") || "unchanged"} (not a disposal)`;
+        ev.note = `${saleNote}collateral ${parts.join(", ") || "unchanged"} (not a disposal)`;
         break;
       }
       case "perps_tpsl": case "perps_limit_place": case "dca_deposit": {
@@ -756,7 +810,9 @@ export function buildEvents(txs: TxRow[], manual: ManualRow[], priceAt: PriceAt,
           entryPrice: r6(e.f.entryPrice != null ? usd(e.f.entryPrice) : tr.entryDen ? tr.entryNum / tr.entryDen : 0), exitPrice: r6(usd(e.f.price)),
           feesUsd: r6(usd(e.f.feesUsd) + usd(e.f.liqFeeUsd) + openFees), resultBeforeFeesUsd: r6((e.f.profit ? 1 : -1) * usd(e.f.pnlUsd)),
           resultAfterFeesUsd: r6((e.f.profit ? 1 : -1) * usd(e.f.pnlUsd) - (usd(e.f.feesUsd) + usd(e.f.liqFeeUsd) + openFees)), full: d.full, stock, note: PERPS_FLAG,
-          collateralCoin: collateralCoinOf(e, tr.mint), paidInCoin: ((paid) => (paid && paid !== collateralCoinOf(e, tr.mint) ? paid : null))([...use.keys()].join("+")) });
+          collateralCoin: collateralCoinOf(e, tr.mint), paidInCoin: ((paid) => (paid && paid !== collateralCoinOf(e, tr.mint) ? paid : null))(
+            // a trade whose coin paid in was sold at the open: that coin; otherwise the coin(s) the position actually holds
+            [...new Set(perpsSalesAtOpen.filter((x) => x.position === key && x.trade === tr.seq).map((x) => x.soldCoin))].join("+") || [...use.keys()].join("+")) });
         // a close with no collateral posted cannot be booked: an ERROR that holds it (it used to be printed only)
         if (!use.size) { markIncomplete(`close of position ${short(key)} with no collateral posted`); finish(); break; }
         if (stock) {
@@ -896,5 +952,5 @@ export function buildEvents(txs: TxRow[], manual: ManualRow[], priceAt: PriceAt,
     const money = [...r.held].filter(([, q]) => q > 0).map(([t, q]) => `${units(t, q)} ${t}`).join(" + ") || "nothing";
     perpsNotes.push(`order ${short(k)} (position ${short(r.pos)}, made in ${r.sig.slice(0, 8)}): waiting, holding ${money} (${r.collateral > 0 ? "escrow and rent" : "rent"})`);
   }
-  return { events, warnings, errors, errorEvents, holdings, stockPerps, perpsCloses, perpsOpen, perpsNotes, accepted };
+  return { events, warnings, errors, errorEvents, holdings, stockPerps, perpsCloses, perpsOpen, perpsNotes, perpsSalesAtOpen, accepted };
 }

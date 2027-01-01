@@ -42,6 +42,13 @@ export interface PerpsClose {
   /** The position's collateral coin; and the coin(s) paid in for it when different (collateral swapped at the open). */
   collateralCoin: string; paidInCoin: string | null;
 }
+/** A perps open (or a keeper's fill of an order) that swapped the coin paid in into the position's collateral coin: the
+ *  coin paid in was sold at that moment (treatment: accountant to confirm). Quantities as text in coin units, e.g. "20 USDC". */
+export interface SaleAtOpen {
+  eventId: string; date: string; wallet: string; signature: string; position: string; trade: number;
+  sold: string; bought: string; soldCoin: string; proceedsGbp: number;
+}
+export const SALE_AT_OPEN_FLAG = "sale at open: accountant to confirm";
 /** Collateral still posted at the end of our records (the position is open, or its later history is missing). */
 export interface PerpsOpen { position: string; trade: number; wallet: string; posted: string; since: string; lastSig: string; status: string }
 
@@ -65,6 +72,12 @@ export function collateralCoinOf(e: PerpsEvent, mint: string): string {
   const cc = String(e.f.collCustody ?? ""), mc = String(e.f.marketCustody ?? "");
   if (cc && cc === mc) return marketOf(String(e.f.marketMint ?? mint));
   return CUSTODY_COIN[cc] ?? (cc ? `custody ${short(cc)}` : "unknown");
+}
+/** The coin a custody holds, for a swap inside an open: the position's own market custody is the market's coin, others
+ *  by the custody table (Jupiter's public custody accounts). */
+export function coinOfCustody(custody: string, increase: PerpsEvent): string {
+  if (custody === String(increase.f.marketCustody ?? "")) return marketOf(String(increase.f.marketMint ?? ""));
+  return CUSTODY_COIN[custody] ?? `custody ${short(custody)}`;
 }
 export const sideOf = (s: number) => (s === 1 ? "long" : s === 2 ? "short" : `side ${s}`);
 export const tokenOfMint = (mint: string): Token | null =>

@@ -47,7 +47,8 @@ export interface XeroPlan {
  *  - --adjust is REFUSED while anything is held, incomplete or IN XERO, NOW HELD, and whenever the correction would
  *    reverse (or go beyond undoing) part of an existing ADJ; refused = nothing at all is written. */
 export function planXero(i: { journals: EvJournal[]; existingRefs: Set<string>; changed: { ref: string; rows: DiffRow[] }[]; adj: AdjInXero[];
-  held: { ref: string; eventId: string; why: string; status: string }[]; codes: Record<Acct, string>; adjust: boolean; today: string; reason: string }): XeroPlan {
+  held: { ref: string; eventId: string; why: string; status: string }[]; codes: Record<Acct, string>; adjust: boolean; today: string; reason: string;
+  waiting?: { ref: string; eventId: string; why: string }[] }): XeroPlan {
   const buildRefs = new Set(i.journals.map((j) => j.ref));
   const covers = (a: AdjInXero) => [...a.narration.matchAll(/\[SOLX-(?!ADJ-)[^\]]+\]/g)].map((m) => m[0]);
   const parked = i.adj.filter((a) => covers(a).some((r) => !buildRefs.has(r))).map((a) => a.ref);
@@ -72,15 +73,19 @@ export function planXero(i: { journals: EvJournal[]; existingRefs: Set<string>; 
   if (i.adjust && i.held.length) refusal = `REFUSED: --adjust while ${i.held.length} event(s) held (${incomplete.length} incomplete, ${inXero.length} IN XERO, NOW HELD: needs review). Resolve them first; nothing written.`;
   else if (i.adjust && reverses.length) refusal = `REFUSED: --adjust (correction) would reverse part of ${live.map((a) => a.ref).join(", ")} (${reverses.join(", ")}): needs review; nothing written.`;
   const correction = i.adjust && !refusal ? adjustmentJournal(i.today, remaining, i.changed.map((c) => c.ref), i.reason) : null;
-  const todo = i.adjust ? (correction ? [correction] : []) : i.journals.filter((j) => !i.existingRefs.has(j.ref));
+  // a sale-at-open journal waiting for a correction of its trade's close is not written (see waitingForCorrection)
+  const waits = new Set((i.waiting ?? []).map((w) => w.ref));
+  const todo = i.adjust ? (correction ? [correction] : []) : i.journals.filter((j) => !i.existingRefs.has(j.ref) && !waits.has(j.ref));
   return { todo, correction, refusal, remaining: reverses.length || refusal ? new Map() : remaining, line, parked };
 }
 
 /** The status lines the dry run prints (and dryrun-notify.ts reads): one per held event, the PROVISIONAL reason, and the
  *  changed check. Pure, so the notifier's tests use exactly these lines. */
-export function reportLines(i: { plan: XeroPlan; held: { ref: string; eventId: string; why: string; status: string }[]; provisional: string | null; haveCodes: boolean }): string[] {
+export function reportLines(i: { plan: XeroPlan; held: { ref: string; eventId: string; why: string; status: string }[]; provisional: string | null; haveCodes: boolean;
+  waiting?: { ref: string; eventId: string; why: string }[] }): string[] {
   return [
     ...i.held.map((h) => `  ${h.status}: ${h.ref} (${h.eventId}): ${h.why}`),
+    ...(i.waiting ?? []).map((w) => `  WAITING: ${w.ref} (${w.eventId}): ${w.why}`),
     ...(i.provisional ? [`  PROVISIONAL: ${i.provisional}`] : []),
     i.haveCodes ? i.plan.line : "Changed check: not run (accounts missing in Xero).",
   ];
@@ -163,4 +168,66 @@ export function adjustmentJournal(date: string, remaining: Map<string, number>, 
   const ref = `[SOLX-ADJ-${date.replace(/-/g, "")}]`;
   return { ref, date, eventId: ref, kind: "correction", wallet: "MIXED", lines, gainPence: 0,
     narration: `${ref} ${NARRATION_RULES}. TEST ORG ONLY. Correction of ${refs.join(", ")}: ${reason}.`.slice(0, 500) };
+}
+
+/** A [SOLX-…] manual journal as read from Xero: its status, narration and lines (null = lines not read). */
+export interface XeroJournal { ref: string; status: string; narration: string; lines: DemoLine[] | null }
+
+/** Sale-at-open journals that must wait. The trade's close (any of its closes) is already in Xero, posted under the
+ *  old treatment (that close disposed of the coin paid in): writing the open's journal as well would dispose of that
+ *  coin twice. It waits, "needs a correction first", until what Xero holds for that close equals the build in amount
+ *  for every account and wallet (tracking option):
+ *    the close as it stands in Xero + every live correction ([SOLX-ADJ-…]) naming it  =  the close in the build.
+ *  A correction that names other journals too brings them in: then all of them in Xero + those corrections must equal
+ *  all of them in the build. Merely naming the close is not enough; a voided or deleted journal counts for nothing; a
+ *  journal whose lines were not read (or no account codes) keeps the open waiting. An open whose own journal is
+ *  already in Xero is not listed (nothing new would be written). Pure. */
+export function waitingForCorrection(i: { events: Event[]; sales: { eventId: string; position: string; trade: number }[];
+  closes: { eventId: string; position: string; trade: number }[]; journals: EvJournal[]; xero: XeroJournal[]; codes: Record<Acct, string> | null }): { ref: string; eventId: string; why: string }[] {
+  const live = i.xero.filter((x) => x.status !== "DELETED" && x.status !== "VOIDED");
+  const inXero = new Map(live.map((x) => [x.ref, x]));
+  const adjs = live.filter((x) => x.ref.startsWith("[SOLX-ADJ-"));
+  const named = (a: XeroJournal) => [...a.narration.matchAll(/\[SOLX-(?!ADJ-)[^\]]+\]/g)].map((m) => m[0]);
+  const build = new Map(i.journals.map((j) => [j.ref, j]));
+  const acctOf = new Map(Object.entries(i.codes ?? {}).map(([a, c]) => [c, a as Acct]));
+  /** null when Xero holds exactly the build for this close; otherwise why not */
+  const outBy = (closeRef: string): string | null => {
+    if (!i.codes) return "not checked (account codes missing)";
+    const group = new Set([closeRef]), using: XeroJournal[] = [];
+    for (let grew = true; grew;) {
+      grew = false;
+      for (const a of adjs) if (!using.includes(a) && named(a).some((r) => group.has(r))) {
+        using.push(a);
+        for (const r of named(a)) if (!group.has(r)) { group.add(r); grew = true; }
+        grew = true;
+      }
+    }
+    const k = (acct: string, opt: string) => `${acct}|${opt}`, net = new Map<string, number>();
+    const unread = [...group, ...using.map((a) => a.ref)].filter((r) => inXero.has(r) && !inXero.get(r)!.lines);
+    if (unread.length) return `not checked (lines of ${unread.join(", ")} not read)`;
+    for (const r of group) for (const l of build.get(r)?.lines ?? []) net.set(k(l.acct, l.option), (net.get(k(l.acct, l.option)) ?? 0) + l.pence);
+    for (const x of [...[...group].map((r) => inXero.get(r)).filter((x): x is XeroJournal => !!x), ...using])
+      for (const l of x.lines!) {
+        const a = acctOf.get(l.code) ?? `code ${l.code}`;
+        net.set(k(a, l.option), (net.get(k(a, l.option)) ?? 0) - l.pence);
+      }
+    const off = [...net].filter(([, p]) => p !== 0).sort(([a], [b]) => a.localeCompare(b));
+    if (!off.length) return null;
+    const with_ = using.length ? ` with ${using.map((a) => a.ref).join(", ")}` : "";
+    return `in Xero${with_} it still differs from the build by ${off.map(([key, p]) => `${key.replace("|", "/")} ${(p / 100).toFixed(2)}`).join(", ")}`;
+  };
+  const byId = new Map(i.events.map((e) => [e.id, e]));
+  const out: { ref: string; eventId: string; why: string }[] = [];
+  for (const s of i.sales) {
+    const e = byId.get(s.eventId);
+    if (!e || out.some((w) => w.eventId === e.id)) continue;
+    const ref = refForEvent(e);
+    if (inXero.has(ref)) continue;
+    const closeRefs = [...new Set(i.closes.filter((c) => c.position === s.position && c.trade === s.trade)
+      .map((c) => byId.get(c.eventId)).filter((c): c is Event => !!c).map(refForEvent))].filter((r) => inXero.has(r));
+    const pending = closeRefs.map((r) => [r, outBy(r)] as const).filter(([, why]) => why !== null);
+    if (pending.length) out.push({ ref, eventId: e.id,
+      why: `needs a correction first: the trade's close ${pending.map(([r, why]) => `${r} is already in Xero under the old treatment (${why})`).join("; ")}; this journal would count the coin paid in twice` });
+  }
+  return out;
 }
