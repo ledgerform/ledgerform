@@ -16,7 +16,24 @@ export const PROGRAMS = {
   jupiterAggregator: "JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4",
   dflowAggregator: "DF1ow4tspfHX9JwWJsAb9epbkA8hmpSEAtxXy1V27QBH",
   jupiterPerps: "PERPHjGBqRHArX4DySjwM6UJHiR3sWAatqfdBS2qQJu",
+  // Jupiter's order engine (gasless / RFQ swaps): the wallet signs, a relayer pays the fee, a maker fills ("Instruction: Fill")
+  jupiterOrderEngine: "61DFfeTKM7trxYcPQCM78bJ794ddZprZpAwAnLiwTpYH",
 } as const;
+
+/** Bubblegum (compressed NFTs): a "no effect" transaction must use it. */
+export const BUBBLEGUM = "BGUMAp9Gq7iTEuizy4pqaxsTyUCBK68MDfK752saRPUY";
+/** The known spam programs: a transaction is "no effect" only if every program in it, outer and inner,
+ *  is one of these and at least one is Bubblegum (compressed-NFT spam minted to the wallet). Anything else stays unknown. */
+export const KNOWN_SPAM_PROGRAMS: readonly string[] = [
+  BUBBLEGUM,
+  "cmtDvXumGCrqC1Age74AVPhSRVXJMd8PJS91L8KbNCK",   // account compression
+  "noopb9bkMVfRPU8AsbpTUg8AQkHtKwMYZiFUjNRtMmV",   // noop (log wrapper)
+  "CoREENxT6tW1HoK8ypY1SxRMZTcVPm7R94rH4PZNhX7d",  // Metaplex Core
+  "mcmt6YrQEMKw8Mw43FmpRLmf7BqRnFMKmAcbxE3xkAW",   // Metaplex account compression
+  "mnoopTCrg4p8ry25e4bcWA9XZjbNjMTfgYVGGEdRsf3",   // Metaplex noop
+  "ComputeBudget111111111111111111111111111111",
+  "11111111111111111111111111111111",              // System
+];
 
 export const NATIVE_SOL = "SOL"; // pseudo-mint for native lamports
 export const MINTS: Record<string, { symbol: string; decimals: number }> = {

@@ -24,8 +24,10 @@ rules for individuals, and exports the result to Xero as **draft** manual journa
 Solana (public RPC, read-only)
   -> ingest: transactions for your configured wallets          src/ledger/solana.ts, extract.ts
   -> classify: transfers, exchange deposits, swaps, DCA,        src/ledger/classify.ts
-     Jupiter Perps (open / close / TP-SL / limit / cancel), dust, small unrequested receipts, fees
-  -> value in GBP: Coinbase 1-minute candles                    src/ledger/prices.ts
+     Jupiter order-engine swaps, Jupiter Perps (open / close / TP-SL / limit / cancel), dust,
+     small unrequested receipts, known spam with no effect, fees
+  -> value in GBP: Coinbase 1-minute candles, each trade from    src/ledger/prices.ts
+     its own minute
   -> reconcile: ledger balances == on-chain balances, exactly    src/ledger.ts, ledger/reconcile.ts
   -> CGT events: acquisitions and disposals per token            src/pool/events.ts
   -> matching: same-day, then 30-day, then Section 104 pool      src/pool/cgt.ts
@@ -89,6 +91,8 @@ Xero:
 | Sponsored swap (a sponsor lends the wallet SOL, the wallet swaps, then repays the sponsor) | one journal on the swap: the loan and its repayment are not disposals; the sponsor's fee is a small SOL disposal and a cost of the swap; rent returned in the repayment is added to the swap's proceeds (adviser to confirm) |
 | Small unrequested SOL receipt (above the dust limit, under 0.001 SOL; the wallet neither signed nor paid) | Dr SOL holdings at market value, Cr suspense (personal funds); not a disposal |
 | Manual sale for pounds (kind `sale_gbp`, e.g. coins sold for pounds on a payment app) | Dr suspense (personal funds) with the pounds received, Cr token at pooled cost, gain/loss balances |
+| Jupiter order-engine swap (the wallet signs, a relayer pays the fee, a maker fills) | like a swap; rent the wallet paid for its own new token accounts stays its own money |
+| Known spam with no effect (e.g. a compressed NFT minted to the wallet) | no journal: listed, nothing booked |
 | Transfers between own wallets, exchange deposits, collateral posted, TP/SL rents, limit place/cancel, DCA escrow funding/withdrawal | no journal (not disposals) |
 
 Same-day rule: all of a day's disposals of a token are matched together, as HMRC requires; the day's result is then
@@ -126,10 +130,17 @@ report, the CSV (a status column) and the export, with the reason. A manual exch
 be valued is held the same way. POL is never given a market price: record its GBP value on the manual entry. A real
 value of zero (a liquidation, where nothing comes back) is not incomplete.
 
+**No effect** is only for known spam: no wallet of ours signed it, no balance of ours changed, and every program in it
+is on the known spam list (src/ledger/config.ts) with Bubblegum among them. Anything else that touches nothing of
+ours stays unknown and is flagged. Stored unknowns, no-effect rows and order-engine swaps are judged again on every
+run.
+
 **Checks that stop a run passing quietly:** a close with no matched collateral (a partial close, a missing open, an
 unsupported pattern) is reported as an **error**. These are **held** (an error, no journal, and later events in the
-same coin wait): a coin the engine does not pool moving together with a pooled coin (SOL, USDC, POL), or in any perps
-transaction; an unknown transaction that moved a pooled coin; an unrecognised DCA escrow transaction; an escrow fill
+same coin wait): a coin the engine does not pool moving together with a pooled coin (SOL, USDC, BTC, ETH, USDT, POL), or in any perps
+transaction; an unknown transaction that moved a pooled coin (incl. a Jupiter order-engine transaction that is not
+exactly one coin out and one different coin in, or where any of the coin given comes back up on an account of ours);
+a transaction classified as no effect in which something of ours moved after all; an unrecognised DCA escrow transaction; an escrow fill
 without both an input and an output; a sponsored loan or repayment whose swap is missing; a manual entry without its
 cost, its proceeds or the reference linking a swap's two legs; a perps transaction whose events cannot be read, a
 position another wallet owns, a payout that does not add up, or order money that does not all come back (these hold
@@ -164,7 +175,8 @@ requests and DCA escrow), within dust tolerance; a mismatch is an error.
 network access or Xero connection is needed. Covered:
 
 - ingestion and classification of each transaction type, incl. small unrequested receipts and unknowns classified
-  again;
+  again; Jupiter order-engine fills (the leftover check and the wrapped SOL remainder); known Bubblegum spam only as
+  "no effect";
 - BTC, ETH and USDT by exact mint and decimals, and the 1% rate check; a sale for pounds to personal funds;
 - each matching rule: same-day priority, 30-day incl. the day-31 boundary, Section 104 average;
 - the perps collateral and escrow rules, per position (partial closes, keeper fills, orders, own-account rent, held

@@ -40,6 +40,7 @@ async function main(): Promise<number> {
   for (const l of screenHeader(commit, pool.events.length, journals.length)) console.log(l);
   if (pool.warnings.length) for (const w of pool.warnings) console.log(`  warning: ${w}`);
   for (const a of pool.accepted) console.log(`  accepted: ${a}`);   // shown, but not a warning
+  for (const a of pool.noEffect) console.log(`  ${a}`);             // listed: no effect on us, nothing booked
   for (const c of pool.check) console.log(`  pool vs holdings ${c.token}: ${c.ok ? "OK" : `MISMATCH diff ${c.diff}`}`);
   if (pool.errors.length) for (const e of pool.errors) console.log(`  ERROR: ${e}`);
   console.log(`  P&L by wallet 2026/27: ${[...pool.pnl.crypto].map(([w, v]) => `${w} £${v.toFixed(2)}`).join(", ") || "none"}${[...pool.pnl.stocks].map(([w, v]) => `; ${w} stock perps £${v.toFixed(2)} (non-crypto derivative: separate treatment, adviser to confirm)`).join("")}`);

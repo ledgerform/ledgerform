@@ -228,8 +228,10 @@ async function main(): Promise<number> {
   const relinked = relinkSponsored();
   if (relinked) log(`sponsored swaps: ${relinked} classification(s) linked or unlinked`);
   // stored unknowns are classified again every run (a rule added since may now apply, e.g. small unrequested receipts)
-  const rechecked = recheckUnknowns(ledger, context());
+  const reworded = { reworded: 0 };
+  const rechecked = recheckUnknowns(ledger, context(), reworded);
   if (rechecked) log(`unknowns classified again: ${rechecked} now recognised`);
+  if (reworded.reworded) log(`"no effect" rows: ${reworded.reworded} stored reason(s) brought up to date (type unchanged)`);
   const val = await value();
   let rec = await reconcile();
   if (!rec.every((r) => r.pass)) {

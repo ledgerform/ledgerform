@@ -44,6 +44,8 @@ export interface TxRow {
   escrowOf?: string;
   /** Token accounts the wallet owns that this transaction closed (any transaction type), with their lamports. */
   ownClosed?: [string, number][];
+  /** A Jupiter order-engine swap: token accounts of the wallet created here with rent the wallet itself paid (read.ts). */
+  ownCreated?: [string, number][];
   /** Set on the rows of a linked sponsored swap (loan, swap, repayment). */
   link?: SponsorLink;
   /** A swap: the fee a wallet or website took, in the coin received (base units), read from the transaction (read.ts). */
@@ -99,6 +101,8 @@ export interface BuildResult {
   perpsSalesAtOpen: SaleAtOpen[];
   /** Unknown transactions on the accepted list that moved nothing: listed as accepted, not warnings. */
   accepted: string[];
+  /** Transactions no wallet of ours signed that changed no balance of ours (classified no_effect): listed, nothing booked. */
+  noEffect: string[];
 }
 export interface StockPerp { eventId: string; date: string; wallet: string; signature: string; postedGbp: number; receivedGbp: number; pnlGbp: number; note: string }
 /** Small unrequested receipts alert when more than this many arrive in a UK day, or they total over this in a day. */
@@ -107,7 +111,7 @@ export const SMALL_RECEIPTS_SOL_PER_DAY = 1_000_000;   // 0.001 SOL in lamports
 export const STOCK_PERP_FLAG ="non-crypto derivative: separate treatment, adviser to confirm";
 
 export function buildEvents(txs: TxRow[], manual: ManualRow[], priceAt: PriceAt, opts: { stockPerps?: Set<string>; accepted?: Map<string, string> } = {}): BuildResult {
-  const accepted: string[] = [];
+  const accepted: string[] = [], noEffect: string[] = [];
   const warnings: string[] = [], errors: string[] = [];
   // the event each ERROR belongs to (null: none). An ERROR whose event is held is tied to it; any other refuses a commit.
   const errorEvents: (string | null)[] = [];
@@ -289,7 +293,8 @@ export function buildEvents(txs: TxRow[], manual: ManualRow[], priceAt: PriceAt,
     if (fee) delta.set("SOL", (delta.get("SOL") ?? 0) + fee);
     // token accounts the wallet itself owns (e.g. its wrapped SOL account) created or closed here: their rent is still the
     // wallet's own money, so it is neither spent nor order rent, nor close proceeds when it comes back
-    for (const [k, l] of tx.perps?.accounts?.ownCreated ?? []) { delta.set("SOL", (delta.get("SOL") ?? 0) + l); bump(walletNet, "SOL", l); ownOpen.set(k, l); }
+    // (a Jupiter order-engine swap's: only the accounts whose rent the wallet itself paid; read.ts ownCreated)
+    for (const [k, l] of [...(tx.perps?.accounts?.ownCreated ?? []), ...(tx.ownCreated ?? [])]) { delta.set("SOL", (delta.get("SOL") ?? 0) + l); bump(walletNet, "SOL", l); ownOpen.set(k, l); }
     // closed again (by this or ANY other transaction: a swap that unwraps SOL, a plain close-account): the rent coming back
     // is the wallet's own money already counted, not income and not proceeds. Only for an account a perps transaction
     // created (ownOpen): one another transaction created (e.g. a swap, whose rent it booked) gives its rent back normally
@@ -953,6 +958,14 @@ export function buildEvents(txs: TxRow[], manual: ManualRow[], priceAt: PriceAt,
         ev.note = "dca_withdraw (own-account transfer, not a disposal)";
         break;
       }
+      case "no_effect": {
+        // not signed by any wallet of ours, no balance of ours changed (ledger/classify.ts): listed, nothing booked. If
+        // anything moved after all (a coin, or a fee the wallet paid), it is not that: held, for review
+        if ([...delta].some(([, r]) => r !== 0) || unpooled.length || fee) { markIncomplete("classified as no effect, but something of ours moved"); break; }
+        noEffect.push(`${tx.signature.slice(0, 8)} ${tx.label}: no effect (not signed by any wallet of ours; no balance of ours changed); nothing booked`);
+        ev.note = "no effect on us: nothing booked";
+        break;
+      }
       case "unknown": {
         // an unrecognised transaction that moved a pooled coin (SOL, USDC or POL, apart from the network fee) is an ERROR
         // and held; one that moved only coins we do not pool, or nothing (spam), is a warning: listed, never silent
@@ -1036,5 +1049,5 @@ export function buildEvents(txs: TxRow[], manual: ManualRow[], priceAt: PriceAt,
   for (const [day, d] of smallByDay) if (d.n > SMALL_RECEIPTS_PER_DAY || d.raw > SMALL_RECEIPTS_SOL_PER_DAY)
     warnings.push(`small unrequested receipts on ${day}: ${d.n}, ${units("SOL", d.raw)} SOL in all (${[d.n > SMALL_RECEIPTS_PER_DAY ? `more than ${SMALL_RECEIPTS_PER_DAY} in a day` : "",
       d.raw > SMALL_RECEIPTS_SOL_PER_DAY ? "over 0.001 SOL in a day" : ""].filter(Boolean).join(", ")}): review who is sending them`);
-  return { events, warnings, errors, errorEvents, holdings, stockPerps, perpsCloses, perpsOpen, perpsNotes, perpsSalesAtOpen, accepted };
+  return { events, warnings, errors, errorEvents, holdings, stockPerps, perpsCloses, perpsOpen, perpsNotes, perpsSalesAtOpen, accepted, noEffect };
 }

@@ -1,6 +1,6 @@
 // Pure classification of one transaction from one wallet's point of view.
 // Rules are applied in order; the first match wins. Each result records the rule and program ids it used.
-import { NATIVE_SOL, PROGRAMS, WSOL_MINT } from "./config.js";
+import { BUBBLEGUM, KNOWN_SPAM_PROGRAMS, MINTS, NATIVE_SOL, PROGRAMS, WSOL_MINT } from "./config.js";
 import type { Extracted } from "./extract.js";
 
 export type TxType =
@@ -8,7 +8,7 @@ export type TxType =
   | "perps_open" | "perps_close" | "perps_collateral" | "perps_tpsl" | "perps_limit_place" | "perps_request_cancel"
   | "dca_deposit" | "dca_fill" | "dca_withdraw" | "escrow_fund" | "escrow_return"
   | "sponsor_loan" | "sponsor_repay"
-  | "fee_only" | "dust_spam" | "small_receipt" | "unknown";
+  | "fee_only" | "dust_spam" | "small_receipt" | "no_effect" | "unknown";
 
 /** A small unrequested SOL receipt is under this (0.001 SOL) and above the dust limit; 0.001 SOL or more stays unknown. */
 export const SMALL_RECEIPT_MAX_LAMPORTS = 1_000_000;
@@ -156,6 +156,36 @@ export function classify(x: Extracted, ctx: Context): Classification {
     return res("swap", "DFlow aggregator, wallet signed", [...used, ...venues], { notes: legs });
   }
 
+  // 4c. Jupiter order engine fill (modelled on 4b). A swap only if it succeeded (a failed one stopped at
+  //     rule 1), the log shows "Instruction: Fill", this wallet signed it, and the wallet has exactly one coin out and one
+  //     different coin in. Native and wrapped SOL are one leg; the network fee the wallet paid and the rent it paid for its
+  //     own new token accounts are not legs (pool/events.ts keeps both apart). No part of the coin given may come back, nor
+  //     part of the coin received leave, in the same transaction. Anything else: unknown (held); a leg is never dropped.
+  if (x.programs.includes(PROGRAMS.jupiterOrderEngine)) {
+    const used = [PROGRAMS.jupiterOrderEngine];
+    const no = (why: string) => res("unknown", `Jupiter order engine: ${why}`, used, { notes: "review: Jupiter order-engine transaction" });
+    if (!x.walletSigned) return no("not signed by this wallet");
+    if (!x.instructionNames.includes("Fill")) return no('no "Instruction: Fill" in the log');
+    const coin = (mint: string) => (mint === NATIVE_SOL || mint === WSOL_MINT ? "SOL" : mint);
+    const name = (c: string) => (c === "SOL" ? "SOL" : MINTS[c]?.symbol ?? short(c));
+    const legs = new Map<string, bigint>();
+    for (const m of x.movements) legs.set(coin(m.mint), (legs.get(coin(m.mint)) ?? 0n) + m.delta);
+    legs.set("SOL", (legs.get("SOL") ?? 0n) + (x.feePayer === w ? x.feeLamports : 0n) + (x.ownRentPaid ?? 0n));
+    const moved = [...legs].filter(([, d]) => d !== 0n);
+    const desc = moved.map(([c, d]) => `${name(c)} ${d > 0n ? "+" : ""}${d}`).join(", ") || "nothing";
+    const gave = moved.filter(([, d]) => d < 0n), got = moved.filter(([, d]) => d > 0n);
+    if (gave.length !== 1 || got.length !== 1) return no(`not exactly one coin out and one different coin in (${desc})`);
+    const [g] = gave[0]!, [r] = got[0]!;
+    // the coin given going back up on ANY account of ours, from the balances before and after, with or without a visible
+    // transfer: not a clean swap
+    const up = givenCameBack(x, g, ctx);
+    if (up > 0n) return no(`the ${name(g)} given went back up on an account of ours (+${up}) (${desc})`);
+    if (x.transfers.some((t) => t.to === w && t.from !== w && coin(t.mint) === g && t.amount > 0n)) return no(`a leftover of ${name(g)} came back to the wallet (${desc})`);
+    if (x.transfers.some((t) => t.from === w && t.to !== w && coin(t.mint) === r && t.amount > 0n)) return no(`a leftover of ${name(r)} left the wallet (${desc})`);
+    const venues = x.programs.filter((p) => !Object.values(PROGRAMS).includes(p as never));
+    return res("swap", "Jupiter order engine fill, wallet signed", [...used, ...venues], { notes: desc });
+  }
+
   // 5. Between the owner's own wallets: never a disposal.
   const ownOther = [...ins.map((t) => t.from), ...outs.map((t) => t.to)].find((a) => a in ctx.own && a !== w);
   if (ownOther) return res("internal_transfer", `transfer with own wallet ${ctx.own[ownOther]}`, [PROGRAMS.system], { counterparty: ownOther, counterpartyLabel: ctx.own[ownOther] ?? null });
@@ -194,7 +224,46 @@ export function classify(x: Extracted, ctx: Context): Classification {
     return res("fee_only", "only the network fee moved", progs);
   }
 
+  // 8b. No effect: no wallet of ours signed it and no balance of ours changed at all (spam, e.g. a
+  //     compressed NFT minted to the wallet): listed, nothing booked. A movement or a signature of ours: never this. Last
+  //     of the rules, so a keeper's perps or recurring transaction (handled above) is never taken for it.
+  //     Only for known spam: also every program in it, outer and inner, is on the known spam list
+  //     (config.ts KNOWN_SPAM_PROGRAMS) and at least one is Bubblegum. Anything else stays unknown and is flagged.
+  const ours = (a: string) => a in ctx.own || !!ctx.escrows?.[a];
+  const untouched = !x.signers.some(ours) && x.feePayer !== w && !x.movements.length && !x.transfers.some((t) => t.amount > 0n && (ours(t.from) || ours(t.to)))
+    && !(x.balances ?? []).some((b) => ours(b.owner) && (b.pre !== b.post || b.preLamports !== b.postLamports));
+  const notOnList = x.programs.filter((p) => !KNOWN_SPAM_PROGRAMS.includes(p));
+  if (untouched && !notOnList.length && x.programs.includes(BUBBLEGUM))
+    return res("no_effect", "not signed by any wallet of ours; no balance of ours changed; known spam (Bubblegum)", progs, { notes: "no effect: listed, nothing booked" });
+
   // 9. Anything else needs a human.
   const cp = ins[0]?.from ?? outs[0]?.to ?? null;
-  return res("unknown", "no rule matched", progs, { counterparty: cp, notes: "review" });
+  const why = !untouched ? "" : notOnList.length ? ` (touches nothing of ours, but not known spam: ${notOnList.map(short).join(", ")} not on the spam list)`
+    : " (touches nothing of ours, but not known spam: no Bubblegum)";
+  return res("unknown", `no rule matched${why}`, progs, { counterparty: cp, notes: "review" });
+}
+
+/** How much of the coin given (`coin`: "SOL" for native and wrapped SOL, else a mint) went UP on any account of ours in
+ *  this transaction, from the balances before and after (pure). Ours: a wallet of ours or an escrow of ours, and every
+ *  token account they own. For SOL: wrapped SOL up on a token account of ours, plus native SOL up on a wallet of ours
+ *  beyond what our own token accounts closed here give back of their own: their rent, and the wrapped SOL that was ours
+ *  in them before and not sold (what they held less what visibly left them for an account not ours). Wrapped SOL sent
+ *  INTO one before it closes is not ours before: it counts as coming back. No visible outflow: none of it counts as ours
+ *  (flagged rather than guessed). */
+export function givenCameBack(x: Extracted, coin: string, ctx: Context): bigint {
+  const ours = (a: string) => a in ctx.own || !!ctx.escrows?.[a];
+  const bal = x.balances ?? [];
+  const rise = (b: { pre: bigint; post: bigint }) => (b.post > b.pre ? b.post - b.pre : 0n);
+  if (coin !== "SOL") return bal.filter((b) => b.mint === coin && b.mint !== NATIVE_SOL && ours(b.owner)).reduce((s, b) => s + rise(b), 0n);
+  const wrapped = bal.filter((b) => b.mint === WSOL_MINT && ours(b.owner)).reduce((s, b) => s + rise(b), 0n);
+  const native = bal.filter((b) => b.mint === NATIVE_SOL && ours(b.account)).reduce((s, b) => s + rise(b), 0n);
+  // what our own token accounts closed here give back of their own: rent, and for wrapped SOL the remainder not sold
+  const oursAcct = new Set(bal.filter((b) => b.mint !== NATIVE_SOL && ours(b.owner)).map((b) => b.account));
+  const closedOwn = bal.filter((b) => b.mint !== NATIVE_SOL && ours(b.owner) && b.preLamports > 0n && b.postLamports === 0n).reduce((s, b) => {
+    if (b.mint !== WSOL_MINT) return s + b.preLamports;
+    const out = x.transfers.filter((t) => t.fromAccount === b.account && t.mint === WSOL_MINT && !(t.toAccount && (oursAcct.has(t.toAccount) || ours(t.toAccount)))).reduce((q, t) => q + t.amount, 0n);
+    const remainder = out > 0n && b.pre > out ? b.pre - out : 0n;
+    return s + (b.preLamports - b.pre) + remainder;
+  }, 0n);
+  return wrapped + (native > closedOwn ? native - closedOwn : 0n);
 }

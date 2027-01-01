@@ -76,7 +76,7 @@ export function explainMismatch(events: Event[], check: { token: Token; diff: nu
 /** Pools from ledger inputs (pure). `held` = events held while something is incomplete; `provisional` = why the totals
  *  are provisional, or null when nothing is incomplete. */
 export function poolFrom(txs: TxRow[], manual: ManualRow[], priceAt: PriceAt, opts: { stockPerps?: Set<string>; accepted?: Map<string, string>; acceptedWarning?: string | null } = {}) {
-  const { events, warnings, errors, errorEvents, holdings, stockPerps, perpsCloses, perpsOpen, perpsNotes, perpsSalesAtOpen, accepted } = buildEvents(txs, manual, priceAt, opts);
+  const { events, warnings, errors, errorEvents, holdings, stockPerps, perpsCloses, perpsOpen, perpsNotes, perpsSalesAtOpen, accepted, noEffect } = buildEvents(txs, manual, priceAt, opts);
   const res = matchAll(events.flatMap((e) => e.acqs), events.flatMap((e) => e.disps));
   const held = heldEvents(events);
   // ERRORs not tied to a held event: these refuse a --commit (an ERROR tied to a held event only holds that event)
@@ -91,7 +91,7 @@ export function poolFrom(txs: TxRow[], manual: ManualRow[], priceAt: PriceAt, op
     if (left !== 0) untiedErrors.push(msg);
   }
   const pnl = walletPnl(events, res.rows, stockPerps);
-  return { events, rows: res.rows, pools: res.pools, warnings: [...(opts.acceptedWarning ? [opts.acceptedWarning] : []), ...warnings, ...res.warnings], errors, untiedErrors, check, explain, stockPerps, pnl, held, perpsCloses, perpsOpen, perpsNotes, perpsSalesAtOpen, accepted,
+  return { events, rows: res.rows, pools: res.pools, warnings: [...(opts.acceptedWarning ? [opts.acceptedWarning] : []), ...warnings, ...res.warnings], errors, untiedErrors, check, explain, stockPerps, pnl, held, perpsCloses, perpsOpen, perpsNotes, perpsSalesAtOpen, accepted, noEffect,
     provisional: provisionalReason(events, held) };
 }
 

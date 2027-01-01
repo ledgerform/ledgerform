@@ -1,6 +1,8 @@
 // Read ledger.db into pooling inputs (read-only).
 import type { DatabaseSync } from "node:sqlite";
 import { INDIVIDUALS_NOTICE } from "../notice.js";
+import { PROGRAMS } from "../ledger/config.js";
+import { ownRentPaid } from "../ledger/extract.js";
 import { PERPS_PROGRAM, perpsEventsOf } from "../ledger/perps-events.js";
 import { type PriceRow, quoteFor } from "../ledger/prices.js";
 import type { Token } from "./cgt.js";
@@ -83,13 +85,19 @@ export function readTxs(db: DatabaseSync): TxRow[] {
       } else perps = { events: [], errors: ["raw transaction not stored: Jupiter Perps events cannot be read"] };
     }
     // any other transaction: the wallet's own token accounts it closed (one a perps transaction created is followed)
-    let ownClosed: [string, number][] | undefined;
+    let ownClosed: [string, number][] | undefined, ownCreated: [string, number][] | undefined;
     if (!perps && rawOf) {
       const raw = rawOf.get(r.signature) as { json: string } | undefined;
-      const oc = raw ? rentAccounts(JSON.parse(raw.json), r.wallet).ownClosed : [];
+      const j = raw ? JSON.parse(raw.json) : null;
+      const oc = j ? rentAccounts(j, r.wallet).ownClosed : [];
       if (oc.length) ownClosed = oc;
+      // a Jupiter order-engine swap: rent the wallet itself paid for its own new token accounts is still its
+      // money, not SOL sold (followed like a perps transaction's own accounts, so it is not income when it comes back)
+      const mine = j && r.type === "swap" && String(r.programs ?? "").includes(PROGRAMS.jupiterOrderEngine) ? ownRentPaid(j, r.wallet) : [];
+      if (mine.length) ownCreated = mine;
     }
     return { signature: r.signature, wallet: r.wallet, label: r.label, type: r.type, blockTime: Number(r.block_time), ...(perps ? { perps } : {}), ...(ownClosed ? { ownClosed } : {}),
+      ...(ownCreated ? { ownCreated } : {}),
       ...(walletFee ? { walletFee } : {}),
       feeLamports: Number(r.fee_lamports), walletPaidFee: r.fee_payer === r.wallet, legs: ls, escrowOf: r.parent ?? undefined,
       ...(r.link ? { link: JSON.parse(r.link) } : {}) };
@@ -105,21 +113,18 @@ export function readManual(db: DatabaseSync): ManualRow[] {
   });
 }
 
-/** The stored price row nearest to `ts` (as before), used only if its candle is within 10 minutes of `ts`; the source
- *  records the candle and how many minutes away it was. */
+/** The stored price row of the transaction's OWN minute (each trade from its own minute's candle; a
+ *  neighbouring minute's row is never used, even when nearer), used only if its candle is within 10 minutes of `ts`;
+ *  the source records the candle and how many minutes away it was. No row for that minute: no price (held as missing).
+ *  The ledger run stores a row for the minute of every transaction it values. */
 export function priceLookup(db: DatabaseSync): PriceAt {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const ps = db.prepare(`SELECT ts, sol_gbp, usdc_gbp, ${priceExtraCols(db)} source FROM prices ORDER BY ts`).all() as any[];
+  const ps = new Map((db.prepare(`SELECT ts, sol_gbp, usdc_gbp, ${priceExtraCols(db)} source FROM prices ORDER BY ts`).all() as any[]).map((p) => [p.ts, p]));
   return (token: Token, ts: number) => {
     if (token === "POL") return null;                      // POL is never given a market price here
-    let best: { gbp: number; source: string; ageMin: number; d: number } | null = null;
-    for (const p of ps) {
-      const d = Math.abs(p.ts - ts);
-      if (d > 900 || (best && d >= best.d)) continue;
-      const q = quoteFor(priceRowOf(p), token, ts);
-      if (q) best = { ...q, d };
-    }
-    return best ? { gbp: best.gbp, source: `${best.source} (${best.ageMin} min away)` } : null;
+    const p = ps.get(ts - (ts % 60));
+    const q = p ? quoteFor(priceRowOf(p), token, ts) : null;
+    return q ? { gbp: q.gbp, source: `${q.source} (${q.ageMin} min away)` } : null;
   };
 }
 

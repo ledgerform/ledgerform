@@ -2,7 +2,8 @@
 import { NATIVE_SOL, PROGRAMS } from "./config.js";
 
 export interface Movement { mint: string; pre: bigint; post: bigint; delta: bigint }
-export interface Transfer { kind: "sol" | "token"; mint: string; from: string; to: string; amount: bigint }
+export interface Transfer { kind: "sol" | "token"; mint: string; from: string; to: string; amount: bigint;
+  /** a token transfer: the token accounts themselves (from/to are their owners where known) */ fromAccount?: string; toAccount?: string }
 
 export interface Extracted {
   signature: string;
@@ -19,10 +20,48 @@ export interface Extracted {
   instructionNames: string[]; // "Program log: Instruction: X" names, in order
   movements: Movement[]; // native SOL (mint "SOL") + tokens owned by the wallet, non-zero only
   transfers: Transfer[]; // parsed System and SPL transfers, with token accounts resolved to owners where known
+  /** rent the wallet itself paid for its own token accounts created here (still its money: ownRentPaid) */
+  ownRentPaid?: bigint;
+  /** every account in the transaction, before and after: native SOL of each key (mint "SOL", owner = the key itself) and
+   *  each token account (its owner and mint; a token account absent before or after counts as 0 then), with its lamports */
+  balances?: AccountBalance[];
 }
+export interface AccountBalance { account: string; owner: string; mint: string; pre: bigint; post: bigint; preLamports: bigint; postLamports: bigint }
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Tx = any;
+
+/** Token accounts of the wallet CREATED in a successful transaction whose rent the wallet ITSELF paid (the account-create
+ *  instruction names the wallet as the payer), with that rent in lamports (a wrapped SOL account's wrapped SOL left out).
+ *  That rent is still the wallet's own money, moved into its own account: not spent and not sold. An account someone
+ *  else paid for (a relayer, a maker) is not in the list: the wallet's own SOL did not pay for it. Pure. */
+export function ownRentPaid(tx: Tx, wallet: string): [string, number][] {
+  const meta = tx?.meta, msg = tx?.transaction?.message;
+  if (!meta || meta.err || !msg) return [];
+  const keys: string[] = [...msg.accountKeys.map((k: { pubkey: string } | string) => (typeof k === "string" ? k : k.pubkey)),
+    ...(meta.loadedAddresses?.writable ?? []), ...(meta.loadedAddresses?.readonly ?? [])];
+  const own = new Set<number>(), wrapped = new Map<number, number>();
+  for (const b of (meta.postTokenBalances ?? []) as { accountIndex: number; owner?: string; mint?: string; uiTokenAmount?: { amount?: string } }[]) {
+    if (b.owner !== wallet) continue;
+    own.add(b.accountIndex);
+    if (b.mint === "So11111111111111111111111111111111111111112") wrapped.set(b.accountIndex, Number(b.uiTokenAmount?.amount ?? 0));
+  }
+  const out: [string, number][] = [];
+  for (const ix of [...msg.instructions, ...(meta.innerInstructions ?? []).flatMap((g: { instructions: unknown[] }) => g.instructions)]) {
+    const p = ix?.parsed;
+    if (!p || typeof p !== "object") continue;
+    let acct: string | undefined, payer: string | undefined;
+    if ((p.type === "create" || p.type === "createIdempotent") && p.info?.wallet === wallet) { acct = p.info.account; payer = p.info.source; }
+    else if (ix.programId === PROGRAMS.system && p.type === "createAccount") { acct = p.info?.newAccount; payer = p.info?.source; }
+    if (!acct || payer !== wallet || out.some(([a]) => a === acct)) continue;
+    const i = keys.indexOf(acct);
+    // an own token account that did not exist before (createIdempotent on an existing account pays nothing)
+    if (i < 0 || !own.has(i) || Number(meta.preBalances?.[i] ?? 0) !== 0) continue;
+    const rent = Number(meta.postBalances?.[i] ?? 0) - (wrapped.get(i) ?? 0);
+    if (rent > 0) out.push([acct, rent]);
+  }
+  return out;
+}
 
 export function extract(tx: Tx, wallet: string): Extracted {
   const msg = tx.transaction.message;
@@ -52,6 +91,11 @@ export function extract(tx: Tx, wallet: string): Extracted {
       tokenAcc.set(b.accountIndex, cur);
     }
   }
+  const lamports = (i: number, f: "preBalances" | "postBalances") => BigInt(meta[f]?.[i] ?? 0);
+  const balances: AccountBalance[] = keys.map((k, i) => ({ account: k, owner: k, mint: NATIVE_SOL, pre: lamports(i, "preBalances"), post: lamports(i, "postBalances"),
+    preLamports: lamports(i, "preBalances"), postLamports: lamports(i, "postBalances") }));
+  for (const [idx, a] of tokenAcc) if (keys[idx]) balances.push({ account: keys[idx]!, owner: a.owner, mint: a.mint, pre: a.pre, post: a.post,
+    preLamports: lamports(idx, "preBalances"), postLamports: lamports(idx, "postBalances") });
   const byMint = new Map<string, { pre: bigint; post: bigint }>();
   const ownerOf = new Map<string, string>(); // token account pubkey -> owner
   for (const [idx, a] of tokenAcc) {
@@ -85,7 +129,7 @@ export function extract(tx: Tx, wallet: string): Extracted {
       const mint = p.info.mint ?? mintOfAccount(tokenAcc, keys, p.info.source) ?? mintOfAccount(tokenAcc, keys, p.info.destination) ?? "?";
       const from = ownerOf.get(p.info.source) ?? p.info.authority ?? p.info.multisigAuthority ?? p.info.source;
       const to = ownerOf.get(p.info.destination) ?? p.info.destination;
-      transfers.push({ kind: "token", mint, from, to, amount });
+      transfers.push({ kind: "token", mint, from, to, amount, fromAccount: p.info.source, toAccount: p.info.destination });
     }
   }
 
@@ -108,6 +152,8 @@ export function extract(tx: Tx, wallet: string): Extracted {
     instructionNames,
     movements,
     transfers,
+    ownRentPaid: ownRentPaid(tx, wallet).reduce((s, [, l]) => s + BigInt(l), 0n),
+    balances,
   };
 }
 
