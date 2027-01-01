@@ -5,6 +5,9 @@ import { ownWallets, stockPerpsLabels } from "./ledger/config.js";
 import { matchAll } from "./pool/cgt.js";
 import { buildEvents, type ManualRow, STOCK_PERP_FLAG, type TxRow } from "./pool/events.js";
 import { poolVsHoldings, walletPnl } from "./pool.js";
+import { dec, inc, ownedBy } from "./perps-testkit.js";
+/** Jupiter Perps events for a synthetic transaction (since per-position tracking, every perps transaction carries them). */
+const pev = (...events: ReturnType<typeof inc>[]) => ({ perps: { events: ownedBy(W, events), errors: [] as string[] } });
 
 const W = "FakeStocksWa11et111111111111111111111111";
 const price = (t: string) => ({ gbp: t === "SOL" ? 40 : 0.8, source: "test" });
@@ -13,9 +16,11 @@ let n = 0;
 const tx = (o: Partial<TxRow>): TxRow => ({ signature: `FakeStk${String(n++).padStart(8, "0")}`, wallet: W, label: "STOCKS", type: "perps_open", blockTime: 1797600000,
   feeLamports: 5000, walletPaidFee: true, legs: [], ...o });
 const deposit = tx({ type: "deposit_from_exchange", blockTime: 1797000100, walletPaidFee: false, legs: [{ symbol: "USDC", deltaRaw: 100_000_000n, gbp: 80 }] });
-const open = tx({ legs: [{ symbol: "USDC", deltaRaw: -20_000_000n, gbp: -16 }, { symbol: "SOL", deltaRaw: -5000n, gbp: 0 }] });
+const open = tx({ legs: [{ symbol: "USDC", deltaRaw: -20_000_000n, gbp: -16 }, { symbol: "SOL", deltaRaw: -5000n, gbp: 0 }],
+  ...pev(inc({ pos: "PosStk", sizeAfter: 40_000_000, sizeDelta: 40_000_000, mint: "SynStockMint" })) });
 const close = (usdcBack: bigint, label = "STOCKS") => tx({ type: "perps_close", label, blockTime: 1797602000, walletPaidFee: false,
-  legs: [{ symbol: "USDC", deltaRaw: usdcBack, gbp: Number(usdcBack) / 1e6 * 0.8 }] });
+  legs: [{ symbol: "USDC", deltaRaw: usdcBack, gbp: Number(usdcBack) / 1e6 * 0.8 }],
+  ...pev(dec({ pos: "PosStk", sizeAfter: 0, sizeDelta: 40_000_000, collBefore: 20_000_000, collAfter: 0, mint: "SynStockMint" })) });
 const STOCK = new Set(["STOCKS"]);
 const near = (a: number, b: number, eps = 1e-9) => assert.ok(Math.abs(a - b) < eps, `${a} != ${b}`);
 const check = (b: ReturnType<typeof buildEvents>) => {

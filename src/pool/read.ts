@@ -1,9 +1,40 @@
 // Read ledger.db into pooling inputs (read-only).
 import type { DatabaseSync } from "node:sqlite";
 import { INDIVIDUALS_NOTICE } from "../notice.js";
+import { PERPS_PROGRAM, perpsEventsOf } from "../ledger/perps-events.js";
 import { quoteFor } from "../ledger/prices.js";
 import type { Token } from "./cgt.js";
 import type { ManualRow, PriceAt, TxRow } from "./events.js";
+
+const NATIVE_MINT = "So11111111111111111111111111111111111111112";
+
+/** Accounts (other than the wallet) a successful transaction CREATED (SOL balance from 0) or CLOSED (balance to 0), with
+ *  their lamports: the rent paid and the rent coming back, so each refund can go to whoever paid that account. Token
+ *  accounts the wallet itself owns (ownCreated / ownClosed) are kept apart: their rent is still the wallet's money. */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+export function rentAccounts(raw: any, wallet: string): { created: [string, number][]; closed: [string, number][]; ownCreated: [string, number][]; ownClosed: [string, number][] } {
+  const out = { created: [] as [string, number][], closed: [] as [string, number][], ownCreated: [] as [string, number][], ownClosed: [] as [string, number][] };
+  if (!raw?.meta || raw.meta.err) return out;
+  const keys: string[] = [...(raw.transaction?.message?.accountKeys ?? []).map((k: { pubkey?: string } | string) => (typeof k === "string" ? k : k.pubkey ?? "")),
+    ...(raw.meta.loadedAddresses?.writable ?? []), ...(raw.meta.loadedAddresses?.readonly ?? [])];
+  const pre: number[] = raw.meta.preBalances ?? [], post: number[] = raw.meta.postBalances ?? [];
+  // token accounts the wallet itself owns (its wrapped SOL account, its USDC account): their rent is its own money
+  // A wrapped SOL account's lamports are its rent PLUS the wrapped SOL inside it; the wrapped SOL is already a movement
+  // (wSOL), so only the rent counts here.
+  type TB = { accountIndex: number; owner?: string; mint?: string; uiTokenAmount?: { amount?: string } };
+  const own = new Set<number>(), wrapped = { pre: new Map<number, number>(), post: new Map<number, number>() };
+  for (const [side, list] of [["pre", raw.meta.preTokenBalances ?? []], ["post", raw.meta.postTokenBalances ?? []]] as ["pre" | "post", TB[]][])
+    for (const b of list) {
+      if (b.owner === wallet) own.add(b.accountIndex);
+      if (b.mint === NATIVE_MINT) wrapped[side].set(b.accountIndex, Number(b.uiTokenAmount?.amount ?? 0));
+    }
+  keys.forEach((k, i) => {
+    if (k === wallet || pre[i] === undefined || post[i] === undefined) return;
+    if (pre[i] === 0 && post[i]! > 0) (own.has(i) ? out.ownCreated : out.created).push([k, post[i]! - (own.has(i) ? wrapped.post.get(i) ?? 0 : 0)]);
+    else if (pre[i]! > 0 && post[i] === 0) (own.has(i) ? out.ownClosed : out.closed).push([k, pre[i]! - (own.has(i) ? wrapped.pre.get(i) ?? 0 : 0)]);
+  });
+  return out;
+}
 
 export function readTxs(db: DatabaseSync): TxRow[] {
   // wallets.parent (escrow sub-accounts) is added by the ledger run; a database not yet migrated simply has no escrows
@@ -11,11 +42,13 @@ export function readTxs(db: DatabaseSync): TxRow[] {
   const parentCol = hasParent ? "w.parent" : "NULL";
   const hasLink = (db.prepare("PRAGMA table_info(classifications)").all() as { name: string }[]).some((c) => c.name === "link");
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const rows = db.prepare(`SELECT t.signature, t.wallet, COALESCE(p.label, w.label) AS label, w.owner, ${parentCol} AS parent, c.type, ${hasLink ? "c.link" : "NULL"} AS link, t.block_time, t.fee_lamports, t.fee_payer
+  const rows = db.prepare(`SELECT t.signature, t.wallet, COALESCE(p.label, w.label) AS label, w.owner, ${parentCol} AS parent, c.type, ${hasLink ? "c.link" : "NULL"} AS link, t.block_time, t.fee_lamports, t.fee_payer, t.programs
     FROM transactions t JOIN wallets w ON w.address = t.wallet LEFT JOIN wallets p ON p.address = ${parentCol}
     JOIN classifications c ON c.signature = t.signature AND c.wallet = t.wallet
     ORDER BY t.block_time, t.signature`).all() as any[];
   // each leg's stored GBP value is used only if the candle behind it is within 10 minutes of the transaction
+  const hasRaw = (db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'raw_tx'").all() as unknown[]).length > 0;
+  const rawOf = hasRaw ? db.prepare("SELECT json FROM raw_tx WHERE signature = ?") : null;
   const legs = db.prepare(`SELECT m.symbol, m.delta_raw, m.gbp_value, p.ts AS p_ts, p.sol_gbp, p.usdc_gbp, p.source AS p_source
     FROM movements m LEFT JOIN prices p ON p.ts = m.price_ts WHERE m.signature = ? AND m.wallet = ?`);
   return rows.map((r) => {
@@ -28,7 +61,23 @@ export function readTxs(db: DatabaseSync): TxRow[] {
       return { symbol: l.symbol as string, deltaRaw: BigInt(l.delta_raw), gbp: ok ? Number(l.gbp_value) : null,
         ...(q ? { priceSource: `${q.source} (${q.ageMin} min away)` } : {}) };
     });
-    return { signature: r.signature, wallet: r.wallet, label: r.label, type: r.type, blockTime: Number(r.block_time),
+    // Jupiter Perps: the transaction's events, read from the stored raw transaction (ledger/perps-events.ts)
+    let perps: TxRow["perps"];
+    if (String(r.programs ?? "").includes(PERPS_PROGRAM)) {
+      const raw = rawOf ? rawOf.get(r.signature) as { json: string } | undefined : undefined;
+      if (raw) {
+        const j = JSON.parse(raw.json);
+        perps = { ...perpsEventsOf(j), accounts: rentAccounts(j, r.wallet) };
+      } else perps = { events: [], errors: ["raw transaction not stored: Jupiter Perps events cannot be read"] };
+    }
+    // any other transaction: the wallet's own token accounts it closed (one a perps transaction created is followed)
+    let ownClosed: [string, number][] | undefined;
+    if (!perps && rawOf) {
+      const raw = rawOf.get(r.signature) as { json: string } | undefined;
+      const oc = raw ? rentAccounts(JSON.parse(raw.json), r.wallet).ownClosed : [];
+      if (oc.length) ownClosed = oc;
+    }
+    return { signature: r.signature, wallet: r.wallet, label: r.label, type: r.type, blockTime: Number(r.block_time), ...(perps ? { perps } : {}), ...(ownClosed ? { ownClosed } : {}),
       feeLamports: Number(r.fee_lamports), walletPaidFee: r.fee_payer === r.wallet, legs: ls, escrowOf: r.parent ?? undefined,
       ...(r.link ? { link: JSON.parse(r.link) } : {}) };
   });

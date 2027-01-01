@@ -6,6 +6,7 @@ import { buildEvents, type ManualRow, type TxRow } from "./pool/events.js";
 import { ALLOW } from "./xero-export-events.js";
 import { checkOrg } from "./xero/client.js";
 import { buildEventJournals } from "./xero/event-journals.js";
+import { dec, inc } from "./perps-testkit.js";
 
 test("org guard: only the allow-listed demo organisation passes", () => {
   const demo = { Name: "Demo Company (UK)", IsDemoCompany: true };
@@ -32,9 +33,11 @@ const txs: TxRow[] = [
   { signature: "FakeSwapSigAAAAAAAAAAAAAAAA", wallet: "w1", label: "SPOT", type: "swap", blockTime: day(5), feeLamports: 5000, walletPaidFee: true,
     legs: [{ symbol: "USDC", deltaRaw: -20_000_000n, gbp: -16 }, { symbol: "SOL", deltaRaw: 199_995_000n, gbp: 16 }] },
   { signature: "FakeOpenSigBBBBBBBBBBBBBBBB", wallet: "w2", label: "PERPS", type: "perps_open", blockTime: day(6), feeLamports: 5000, walletPaidFee: true,
-    legs: [{ symbol: "SOL", deltaRaw: -1_000_005_000n, gbp: -80 }] },
+    legs: [{ symbol: "SOL", deltaRaw: -1_000_005_000n, gbp: -80 }],
+    perps: { events: [inc({ pos: "PosX", sizeAfter: 160_000_000, sizeDelta: 160_000_000, owner: "w2" })], errors: [] } },
   { signature: "FakeCloseSigCCCCCCCCCCCCCCC", wallet: "w2", label: "PERPS", type: "perps_close", blockTime: day(7), feeLamports: 5000, walletPaidFee: false,
-    legs: [{ symbol: "USDC", deltaRaw: 110_000_000n, gbp: 88 }] },
+    legs: [{ symbol: "USDC", deltaRaw: 110_000_000n, gbp: 88 }],
+    perps: { events: [dec({ pos: "PosX", sizeAfter: 0, sizeDelta: 160_000_000, collBefore: 80_000_000, collAfter: 0, owner: "w2" })], errors: [] } },
 ];
 
 test("end to end: balanced journals; holdings accounts equal pool cost; refs carry the tx signature", () => {

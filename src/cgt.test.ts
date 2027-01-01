@@ -2,6 +2,9 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { type Acq, type Disp, matchToken } from "./pool/cgt.js";
 import { buildEvents, type TxRow } from "./pool/events.js";
+import { closeReq, dec, inc, limitOrder, ownedBy, tpsl } from "./perps-testkit.js";
+/** Jupiter Perps events for a synthetic transaction (since per-position tracking, every perps transaction carries them). */
+const pev = (...events: ReturnType<typeof inc>[]) => ({ perps: { events: ownedBy(W, events), errors: [] as string[] } });
 
 const A = (date: string, qty: number, cost: number, id = `a-${date}-${qty}`): Acq => ({ id, eventId: id, token: "SOL", ts: Date.parse(`${date}T12:00:00Z`) / 1000, date, qty, cost });
 const D = (date: string, qty: number, proceeds: number, id = `d-${date}-${qty}`): Disp => ({ id, eventId: id, token: "SOL", ts: Date.parse(`${date}T15:00:00Z`) / 1000, date, qty, proceeds });
@@ -58,8 +61,9 @@ test("swap: disposal of the token given, proceeds = value received less fee; tok
 
 test("escrow and limit orders are not disposals (only the wallet's fee is)", () => {
   const { events } = buildEvents([
-    tx({ type: "perps_limit_place", legs: [{ symbol: "SOL", deltaRaw: -200_005_000n, gbp: -16.00 }] }),
-    tx({ type: "perps_request_cancel", blockTime: 1797001000, legs: [{ symbol: "SOL", deltaRaw: 199_995_000n, gbp: 16.00 }] }),
+    tx({ type: "perps_limit_place", legs: [{ symbol: "SOL", deltaRaw: -200_005_000n, gbp: -16.00 }], ...pev(limitOrder("PosE", "ReqE", 200_000_000)) }),
+    // the cancel returns all the order held, less its own 5,000 fee (an order that does not get all its money back holds)
+    tx({ type: "perps_request_cancel", blockTime: 1797001000, legs: [{ symbol: "SOL", deltaRaw: 199_995_000n, gbp: 16.00 }], ...pev(closeReq("ReqE", 200_000_000)) }),
   ], [], price);
   for (const e of events) assert.deepEqual(e.disps.map((d) => d.id.endsWith(":fee")), [true]);
   assert.equal(events.flatMap((e) => e.acqs).length, 0);
@@ -67,9 +71,10 @@ test("escrow and limit orders are not disposals (only the wallet's fee is)", () 
 
 test("perps: collateral posted at open is disposed at close for what came back (USDC)", () => {
   const { events } = buildEvents([
-    tx({ type: "perps_open", legs: [{ symbol: "SOL", deltaRaw: -200_005_000n, gbp: -16.00 }] }),
-    tx({ type: "perps_close", blockTime: 1797050000, walletPaidFee: false, legs: [{ symbol: "USDC", deltaRaw: 20_000_000n, gbp: 16.00 }] }),
-    tx({ type: "perps_request_cancel", blockTime: 1797050010, walletPaidFee: false, legs: [{ symbol: "SOL", deltaRaw: 2_000_000n, gbp: 0.16 }] }),
+    tx({ type: "perps_open", legs: [{ symbol: "SOL", deltaRaw: -200_005_000n, gbp: -16.00 }], ...pev(inc({ pos: "PosC", sizeAfter: 32_000_000, sizeDelta: 32_000_000 }), tpsl("PosC", "ReqC")) }),
+    tx({ type: "perps_close", blockTime: 1797050000, walletPaidFee: false, legs: [{ symbol: "USDC", deltaRaw: 20_000_000n, gbp: 16.00 }],
+      ...pev(dec({ pos: "PosC", sizeAfter: 0, sizeDelta: 32_000_000, collBefore: 16_000_000, collAfter: 0, keeper: true, request: "ReqK" })) }),
+    tx({ type: "perps_request_cancel", blockTime: 1797050010, walletPaidFee: false, legs: [{ symbol: "SOL", deltaRaw: 2_000_000n, gbp: 0.16 }], ...pev(closeReq("ReqC")) }),
   ], [], price);
   const close = events[1]!;
   const d = close.disps.find((x) => !x.id.endsWith(":fee"))!;
@@ -81,9 +86,10 @@ test("perps: collateral posted at open is disposed at close for what came back (
 
 test("perps: SOL returned inside the close first settles open TP/SL escrow (no double count)", () => {
   const { events } = buildEvents([
-    tx({ type: "perps_open", legs: [{ symbol: "SOL", deltaRaw: -300_005_000n, gbp: -12 }] }),
-    tx({ type: "perps_tpsl", blockTime: 1797000100, legs: [{ symbol: "SOL", deltaRaw: -2_113_000n, gbp: -0.08 }] }),
-    tx({ type: "perps_close", blockTime: 1797050000, walletPaidFee: false, legs: [{ symbol: "USDC", deltaRaw: 17_000_000n, gbp: 13 }, { symbol: "SOL", deltaRaw: 2_108_000n, gbp: 0.08 }] }),
+    tx({ type: "perps_open", legs: [{ symbol: "SOL", deltaRaw: -300_005_000n, gbp: -12 }], ...pev(inc({ pos: "PosT", sizeAfter: 30_000_000, sizeDelta: 30_000_000 })) }),
+    tx({ type: "perps_tpsl", blockTime: 1797000100, legs: [{ symbol: "SOL", deltaRaw: -2_113_000n, gbp: -0.08 }], ...pev(tpsl("PosT", "ReqT")) }),
+    tx({ type: "perps_close", blockTime: 1797050000, walletPaidFee: false, legs: [{ symbol: "USDC", deltaRaw: 17_000_000n, gbp: 13 }, { symbol: "SOL", deltaRaw: 2_108_000n, gbp: 0.08 }],
+      ...pev(dec({ pos: "PosT", sizeAfter: 0, sizeDelta: 30_000_000, collBefore: 15_000_000, collAfter: 0, keeper: true, request: "ReqT" }), closeReq("ReqT", 0, true)) }),
   ], [], price);
   const close = events[2]!;
   assert.deepEqual(close.acqs.map((a) => a.token), ["USDC"]);    // the SOL was the TP/SL rent coming back

@@ -79,7 +79,7 @@ Xero:
 |---|---|
 | Purchase from your own money (manual entry) | Dr token holdings at cost, Cr suspense (funds introduced) |
 | Swap (a disposal) | Dr token received at market value, Cr token given at pooled cost, gain/loss balances |
-| Perps close | Cr SOL collateral at pooled cost, Dr tokens received at market value, gain/loss balances |
+| Perps close (full or partial) | Cr the position's collateral released, at pooled cost; Dr tokens received at market value; gain/loss balances |
 | Network / exchange fee paid in tokens | small disposal at market value; cost booked to gain/loss |
 | Asset swapped on another chain (manual `swap_out` + `swap_in` sharing a `reference`) | one journal: Dr token in at value, Cr token out at pooled cost, gain/loss balances |
 | DCA order fill (inside the order's escrow) | like a swap: Dr output token at value, Cr input token at pooled cost, gain/loss balances |
@@ -89,9 +89,16 @@ Xero:
 Holdings are carried at pooled cost per token, so the holdings accounts equal the Section 104 pool cost
 (within line rounding).
 
-**Perps collateral** in any pooled token (SOL, USDC) is not disposed of when posted. At close the collateral token
-is treated as disposed of for the market value of everything received back, less the network fee, and the tokens
-received are acquired at market value. Collateral withdrawals return the token. *v1 assumption, for adviser review.*
+**Perps collateral** in any pooled token (SOL, USDC) is not disposed of when posted. It is tracked per position and
+per trade from Jupiter Perps' own events (read with Ledgerform's description of their layout, src/ledger/perps-events.ts).
+At a close, the collateral it releases is treated as disposed of for the market value of everything received back,
+less the network fee, and the tokens received are acquired at market value. A partial close releases the share of
+collateral its event reports, and the payout must equal that collateral plus the result less fees (to $0.01), or the
+close is held. A keeper filling a request opens or adds to the position from the collateral the request held. Money
+held by limit orders and requests is tracked per order and coin, and must come back in full when the order closes.
+Rent on the wallet's own token accounts (e.g. its wrapped SOL account) created in a perps transaction stays the
+wallet's own money, including when the account is closed later. Collateral withdrawals return the token.
+*v1 assumption, for adviser review.*
 
 **GBP values.** Each coin in a swap or close is valued from the GBP value stored with that movement, used only if the
 Coinbase 1-minute candle behind it is within 10 minutes of the transaction, or else from the stored price nearest to
@@ -110,7 +117,9 @@ unsupported pattern) is reported as an **error**. These are **held** (an error, 
 same coin wait): a coin the engine does not pool moving together with a pooled coin (SOL, USDC, POL), or in any perps
 transaction; an unknown transaction that moved a pooled coin; an unrecognised DCA escrow transaction; an escrow fill
 without both an input and an output; a sponsored loan or repayment whose swap is missing; a manual entry without its
-cost, its proceeds or the reference linking a swap's two legs. A coin the engine does not pool moving on its own, and
+cost, its proceeds or the reference linking a swap's two legs; a perps transaction whose events cannot be read, a
+position another wallet owns, a payout that does not add up, or order money that does not all come back (these hold
+SOL, USDC and every coin the wallet has posted as collateral or order money). A coin the engine does not pool moving on its own, and
 an unknown transaction that moved nothing of the pooled coins, are listed as **warnings** (spam, airdrops). Every run also
 checks pooled quantity per token against everything owned (wallet balances, custodial lots, amounts in positions,
 requests and DCA escrow), within dust tolerance; a mismatch is an error.
@@ -137,7 +146,8 @@ network access or Xero connection is needed. Covered:
 
 - ingestion and classification of each transaction type;
 - each matching rule: same-day priority, 30-day incl. the day-31 boundary, Section 104 average;
-- the perps collateral and escrow rules;
+- the perps collateral and escrow rules, per position (partial closes, keeper fills, orders, own-account rent, held
+  transactions);
 - reading Jupiter Perps events from their byte layout (made-up events): each field read back exactly, and an unknown
   event, a different length or a changed pinned byte refused;
 - journal balancing and the demo-only guard;
@@ -165,8 +175,7 @@ network access or Xero connection is needed. Covered:
   fill, funding or withdrawal is reported as an error.
 - Perps collateral (any pooled token) is treated as disposed at close for what comes back; network fees are small
   disposals and an incidental cost of the swap or close they belong to. Both need adviser confirmation.
-- Partial closes are not yet disposed of in proportion: the first close disposes of all collateral and a later close
-  in the same position is reported as an error.
+- A close of a position opened before the ledger's records (no open seen) is reported as an error.
 - GBP prices come from Coinbase 1-minute candles. A price more than 10 minutes from the transaction is never used:
   the event is held for review instead (see Held, not guessed above).
 - UK rules for individuals only. Companies match differently: same day, then acquisitions in the nine days before a

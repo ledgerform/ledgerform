@@ -8,7 +8,7 @@ import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { INDIVIDUALS_NOTICE, NARRATION_RULES } from "./notice.js";
-import { reportCsv, reportMarkdown, runPool } from "./pool.js";
+import { poolFrom, reportCsv, reportMarkdown, runPool } from "./pool.js";
 import { readManual, readTxs } from "./pool/read.js";
 import { adjustmentJournal, buildEventJournals } from "./xero/event-journals.js";
 import { screenHeader } from "./xero-export-events.js";
@@ -16,7 +16,7 @@ import { Ledger } from "./ledger/db.js";
 import { SPOT } from "./testkit.js";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const empty = { events: [], rows: [], pools: [], warnings: [], errors: [], check: [], stockPerps: [], pnl: { crypto: new Map(), stocks: new Map() }, held: new Map(), provisional: null };
+const empty = poolFrom([], [], () => null);
 
 const COMPANIES = "Companies match differently: same day, then acquisitions in the nine days before a disposal, then the pool (HMRC CRYPTO41350). Ledgerform applies only the rules for individuals (CRYPTO22200).";
 

@@ -14,10 +14,14 @@ import type { Extracted } from "./ledger/extract.js";
 import { candleAgeMin, MAX_PRICE_AGE_MIN, pricesAt, quoteFor } from "./ledger/prices.js";
 import { matchAll } from "./pool/cgt.js";
 import { buildEvents, type ManualRow, type PriceAt, type TxRow } from "./pool/events.js";
+import { dec, inc, ownedBy } from "./perps-testkit.js";
 import { priceLookup, readTxs } from "./pool/read.js";
 import { buildEventJournals, heldEvents, refForEvent } from "./xero/event-journals.js";
 
 const T0 = 1798000000;
+/** Jupiter Perps events for the synthetic perps transactions below (per-position tracking needs them). */
+const pOpen = { perps: { events: ownedBy("W1", [inc({ pos: "PosV1", sizeAfter: 300_000_000, sizeDelta: 300_000_000, openTime: T0 - 600 })]), errors: [] as string[] } };
+const pClose = { perps: { events: ownedBy("W1", [dec({ pos: "PosV1", sizeAfter: 0, sizeDelta: 300_000_000, collBefore: 150_000_000, collAfter: 0, openTime: T0 - 600 })]), errors: [] as string[] } };
 const SOL_P = 150, USDC_P = 0.78;
 /** Prices for SOL and USDC only (BONK is not pooled); `missing` tokens have no price at all. */
 const prices = (missing: string[] = []): PriceAt => (t) => (missing.includes(t) ? null : { gbp: t === "SOL" ? SOL_P : USDC_P, source: "test" });
@@ -73,16 +77,16 @@ test("valuation: DCA fills (wallet and escrow) that cannot be valued -> incomple
 });
 
 test("valuation: perps close that receives a token we do not pool, or has no price, -> incomplete", () => {
-  const open = tx("PerpOpen", "perps_open", [["SOL", -1_000_000_000n, -150]], { blockTime: T0 - 600 });
-  isIncomplete(buildEvents([fund, open, tx("CloseBnk", "perps_close", [["BONK", 7_000_000n, null]])], [lot], prices()), "CloseBnk");
-  isIncomplete(buildEvents([fund, open, tx("CloseNoP", "perps_close", [["USDC", 120_000_000n, null]])], [lot], prices(["USDC"])), "CloseNoP");
+  const open = tx("PerpOpen", "perps_open", [["SOL", -1_000_000_000n, -150]], { blockTime: T0 - 600, ...pOpen });
+  assert.match(isIncomplete(buildEvents([fund, open, tx("CloseBnk", "perps_close", [["BONK", 7_000_000n, null]], pClose)], [lot], prices()), "CloseBnk").incomplete!.reason, /BONK/);
+  assert.match(isIncomplete(buildEvents([fund, open, tx("CloseNoP", "perps_close", [["USDC", 120_000_000n, null]], pClose)], [lot], prices(["USDC"])), "CloseNoP").incomplete!.reason, /no GBP price.*USDC/);
   // the collateral itself cannot be valued at the close
-  isIncomplete(buildEvents([fund, open, tx("CloseNoC", "perps_close", [["USDC", 120_000_000n, 93.6]])], [lot], prices(["SOL"])), "CloseNoC");
+  assert.match(isIncomplete(buildEvents([fund, open, tx("CloseNoC", "perps_close", [["USDC", 120_000_000n, 93.6]], pClose)], [lot], prices(["SOL"])), "CloseNoC").incomplete!.reason, /SOL \(collateral\)/);
 });
 
 test("valuation: a real closing value of zero (liquidation: nothing comes back) still counts as a loss", () => {
-  const open = tx("PerpOpen", "perps_open", [["SOL", -1_000_000_000n, -150]], { blockTime: T0 - 600 });
-  const r = buildEvents([fund, open, tx("Liquid01", "perps_close", [])], [lot], prices());
+  const open = tx("PerpOpen", "perps_open", [["SOL", -1_000_000_000n, -150]], { blockTime: T0 - 600, ...pOpen });
+  const r = buildEvents([fund, open, tx("Liquid01", "perps_close", [], pClose)], [lot], prices());
   const ev = r.events.find((e) => e.signature === "Liquid01")!;
   assert.equal(ev.incomplete, undefined);
   assert.deepEqual(r.errors, []);
