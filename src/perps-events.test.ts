@@ -67,3 +67,10 @@ test("perpsEventsOf reads the Perps program's event self-calls from a transactio
   assert.deepEqual(perpsEventsOf({ meta: { err: { x: 1 }, innerInstructions: [{ index: 0, instructions: [{ programId: PERPS_PROGRAM, data: b58encode(ev) }] }] } }),
     { events: [], errors: [] }, "a failed transaction has no events");
 });
+
+test("the liquidation event's size is the size before liquidation, so it is called sizeUsd (not sizeUsdAfter)", () => {
+  assert.match(LAYOUTS.LiquidateFullPositionEvent!, /\bsizeUsd:u64\b/);
+  assert.doesNotMatch(LAYOUTS.LiquidateFullPositionEvent!, /sizeUsdAfter/);
+  const d = decodeEvent(encodeEvent("LiquidateFullPositionEvent", { sizeUsd: 300_000_000n }));
+  assert.equal(d.f.sizeUsd, 300_000_000n);
+});

@@ -55,7 +55,7 @@ export function dec(o: { pos: string; sizeAfter: number; sizeDelta: number; coll
 /** A liquidation: nothing comes back. */
 export function liq(o: { pos: string; sizeBefore: number; collBefore: number; pnl: number; price?: number; entry?: number; openTime?: number }): PerpsEvent {
   return { name: "LiquidateFullPositionEvent", f: { position: o.pos, side: 1, marketCustody: `custody-${SOL_MINT}`, collCustody: `custody-${SOL_MINT}`,
-    collMint: SOL_MINT, marketMint: SOL_MINT, sizeUsdAfter: big(o.sizeBefore), profit: false, pnlUsd: big(o.pnl), owner: KIT_WALLET, pool: "pool",
+    collMint: SOL_MINT, marketMint: SOL_MINT, sizeUsd: big(o.sizeBefore), profit: false, pnlUsd: big(o.pnl), owner: KIT_WALLET, pool: "pool",
     paidOutUsd: 0n, paidOutTokens: 0n, price: big(o.price ?? 100_000_000), feesUsd: 0n, liqFeeUsd: 0n, time: big(o.openTime ?? T), openCloseFeeUsd: 0n,
     borrowFeeUsd: 0n, impactFeeUsd: 0n, collUsdBefore: big(o.collBefore), collUsdAfter: 0n, positionOpened: big(o.openTime ?? T), entryPrice: big(o.entry ?? 150_000_000) } };
 }

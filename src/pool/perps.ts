@@ -94,7 +94,7 @@ export function positionsOf(events: PerpsEvent[]): string[] {
 
 /** Size before and after, and size removed, of a decrease (a liquidation takes the whole size). */
 export function decreaseSizes(e: PerpsEvent): { before: bigint; after: bigint; removed: bigint } {
-  if (e.name === "LiquidateFullPositionEvent") return { before: big(e.f.sizeUsdAfter), after: 0n, removed: big(e.f.sizeUsdAfter) };
+  if (e.name === "LiquidateFullPositionEvent") return { before: big(e.f.sizeUsd), after: 0n, removed: big(e.f.sizeUsd) };
   const after = big(e.f.sizeUsdAfter), removed = big(e.f.sizeUsd);
   return { before: after + removed, after, removed };
 }

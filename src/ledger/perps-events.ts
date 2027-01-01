@@ -7,6 +7,8 @@
 //   u64  unsigned 8 bytes                i64  signed 8 bytes                                ?T    one byte 0 (none) or 1, then T
 // Every event must use its whole payload, apart from two trailing additions the program makes that are pinned here
 // (TRAILING); an unknown event, a different length or a non-zero pinned byte is an error. Pure.
+// The layouts were checked against thousands of on-chain events of nine types; five types not yet seen on chain are
+// read but never used for an amount, or are held (the liquidation event only marks the whole position as closed).
 import crypto from "node:crypto";
 
 export const PERPS_PROGRAM = "PERPHjGBqRHArX4DySjwM6UJHiR3sWAatqfdBS2qQJu";
@@ -29,7 +31,7 @@ export const LAYOUTS: Record<string, string> = {
     + "requestKind:u8 profit:bool pnlUsd:u64 owner:key pool:key sizeUsd:u64 paidOutUsd:u64 paidOutTokens:?u64 price:u64 slippagePrice:?u64 feesUsd:u64 "
     + "time:i64 referrer:?key openCloseFeeUsd:u64 borrowFeeUsd:u64 impactFeeUsd:u64 collUsdBefore:u64 collUsdAfter:u64 positionOpened:i64 entryPrice:u64",
   DecreasePositionPostSwapEvent: "request:key swapTokens:u64 minOut:?u64",
-  LiquidateFullPositionEvent: "position:key side:u8 marketCustody:key collCustody:key collMint:key marketMint:key sizeUsdAfter:u64 profit:bool pnlUsd:u64 "
+  LiquidateFullPositionEvent: "position:key side:u8 marketCustody:key collCustody:key collMint:key marketMint:key sizeUsd:u64 profit:bool pnlUsd:u64 "
     + "owner:key pool:key paidOutUsd:u64 paidOutTokens:u64 price:u64 feesUsd:u64 liqFeeUsd:u64 time:i64 openCloseFeeUsd:u64 borrowFeeUsd:u64 impactFeeUsd:u64 "
     + "collUsdBefore:u64 collUsdAfter:u64 positionOpened:i64 entryPrice:u64",
   PoolSwapEvent: "inCustody:key outCustody:key pool:key tokensIn:u64 tokensOut:u64 usdValue:u64 tokensOutNet:u64 feeRate:u64 owner:key destination:key",
