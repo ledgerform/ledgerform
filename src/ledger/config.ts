@@ -72,12 +72,26 @@ export function loadCounterparties(): Counterparties {
   return { exchanges: c.exchanges ?? {}, jupiterRecurringSigners: c.jupiterRecurringSigners ?? [], dustMaxLamports: c.dustMaxLamports ?? 10_000 };
 }
 
+/** A Solana public address: base58 that decodes to exactly 32 bytes (pure). */
+export function isSolanaAddress(s: string): boolean {
+  const A = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+  if (!/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(s)) return false;
+  let n = 0n;
+  for (const c of s) n = n * 58n + BigInt(A.indexOf(c));
+  let bytes = 0;
+  while (n > 0n) { n >>= 8n; bytes++; }
+  for (const c of s) { if (c !== "1") break; bytes++; }
+  return bytes === 32;
+}
+
 /** address -> label (upper-cased config key). */
 export function ownWallets(w: Wallets): Record<string, string> {
   const out: Record<string, string> = {};
   for (const [k, v] of Object.entries(w)) {
     if (k === "owners" || k === "scopes" || k.startsWith("_")) continue;
-    if (typeof v !== "string" || !/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(v)) throw new Error(`config/wallets.json: "${k}" is not a Solana address`);
+    if (typeof v !== "string" || !isSolanaAddress(v))
+      throw new Error(`config/wallets.json: "${k}" is not a Solana address${typeof v === "string" && /^Fake/.test(v) ? " (it is the made-up example address)" : ""}: `
+        + `put your own public wallet address there (the example file's addresses are made up and will not work)`);
     if (!/^[a-z]+$/.test(k)) throw new Error(`config/wallets.json: wallet key "${k}" must be lower-case letters (it becomes the label)`);
     if (out[v]) throw new Error(`config/wallets.json: address for "${k}" is already listed as ${out[v]}`);
     out[v] = k.toUpperCase();

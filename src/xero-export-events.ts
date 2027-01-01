@@ -3,9 +3,11 @@
 // reference (tx signature, or the manual entry id) is skipped.
 //   node dist/xero-export-events.js [--commit] [--adjust "reason"]
 import fs from "node:fs";
-import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
-import { DB_FILE, runPool } from "./pool.js";
+import { openLedgerReadOnly, runPool } from "./pool.js";
+import { chainCheck } from "./ledger/reconcile.js";
+import { commitRefusal } from "./xero/gate.js";
+import { trackingOptions } from "./xero/tracking.js";
 import { INDIVIDUALS_NOTICE } from "./notice.js";
 import { checkOrg, getToken, loadEnv, validation, XeroClient } from "./xero/client.js";
 import { type Acct, type AdjInXero, buildEventJournals, type DemoLine, diffJournal, type DiffRow, type EvJournal, planXero, reportLines, waitingForCorrection, xeroHeld } from "./xero/event-journals.js";
@@ -23,7 +25,8 @@ export const ACCOUNTS: Record<Exclude<Acct, "FUNDING">, { name: string; code: st
   USDT_HOLD: { name: "USDT holdings (test)", code: "USDTHT", type: "CURRENT" },
   GAINLOSS: { name: "Crypto disposals gain/loss (test)", code: "SOLGT", type: "OTHERINCOME" },
 };
-const TRACKING = { name: "SOL wallet", options: ["DCA", "SPOT", "PERPS", "USDC", "CUSTODIAL", "STOCKS"] };
+/** The tracking category; its options are built from your own wallet labels (xero/tracking.ts). */
+const TRACKING = { name: "SOL wallet" };
 const gbp = (pence: number) => (pence / 100).toFixed(2);
 
 /** The first lines the export prints. */
@@ -33,8 +36,10 @@ export function screenHeader(commit: boolean, events: number, journals: number):
 
 async function main(): Promise<number> {
   const commit = process.argv.includes("--commit");
-  const ro = new DatabaseSync(DB_FILE, { readOnly: true });
+  const ro = openLedgerReadOnly();
   const pool = runPool(ro);
+  const chain = chainCheck(ro);
+  const labels = (ro.prepare("SELECT label FROM wallets").all() as { label: string }[]).map((w) => w.label);
   ro.close();
   const journals = buildEventJournals(pool.events, pool.rows);
   for (const l of screenHeader(commit, pool.events.length, journals.length)) console.log(l);
@@ -43,6 +48,10 @@ async function main(): Promise<number> {
   for (const a of pool.noEffect) console.log(`  ${a}`);             // listed: no effect on us, nothing booked
   for (const c of pool.check) console.log(`  pool vs holdings ${c.token}: ${c.ok ? "OK" : `MISMATCH diff ${c.diff}`}`);
   if (pool.errors.length) for (const e of pool.errors) console.log(`  ERROR: ${e}`);
+  // the basic gate: checked before Xero is contacted; a dry run shows it, a --commit stops on it
+  const gate = commitRefusal(pool, chain);
+  console.log(`  commit gate: ${gate ?? `passes (pool matches holdings; ${chain.reason}; no untied errors)`}`);
+  if (commit && gate) return 1;
   console.log(`  P&L by wallet 2026/27: ${[...pool.pnl.crypto].map(([w, v]) => `${w} £${v.toFixed(2)}`).join(", ") || "none"}${[...pool.pnl.stocks].map(([w, v]) => `; ${w} stock perps £${v.toFixed(2)} (non-crypto derivative: separate treatment, adviser to confirm)`).join("")}`);
 
   const env = loadEnv();
@@ -164,7 +173,7 @@ async function main(): Promise<number> {
     if (!cat) { console.log(`ABORT: tracking category: ${validation(r.data)}`); return 1; }
     cat.Options = cat.Options ?? [];
   }
-  for (const opt of TRACKING.options) {
+  for (const opt of trackingOptions(labels, todo)) {
     if (cat.Options.some((x: { Name: string }) => x.Name === opt)) continue;
     const r = await xero.call("PUT", `/TrackingCategories/${cat.TrackingCategoryID}/Options`, { json: { Name: opt } });
     if (r.status !== 200) { console.log(`ABORT: tracking option ${opt}: ${validation(r.data)}`); return 1; }

@@ -13,6 +13,6 @@
     "xero:login": "node --disable-warning=ExperimentalWarning dist/xero-login.js",
     "xero:export": "node --disable-warning=ExperimentalWarning dist/xero-export-events.js"
   },
-  "engines": { "node": ">=22.5" },
+  "engines": { "node": ">=22.13" },
   "devDependencies": { "@types/node": "^22.0.0", "typescript": "^5.6.0" }
 }

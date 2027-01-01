@@ -1,5 +1,10 @@
 # Ledgerform
 
+Ledgerform works out UK gains and losses from a Solana wallet. Give it your public wallet address and it reads your
+transactions, applies HMRC's matching rules for individuals and shows how each figure was worked out. It never asks for
+a private key or recovery phrase, and it can't move your coins. It's still being tested, so please don't use the results
+on a tax return. You need to be comfortable using a terminal.
+
 Ledgerform is a trading name of JonAdamLabs Ltd, a company registered in England and Wales (company number 17643901).
 
 > **For individuals only.** Ledgerform applies HMRC's capital gains matching rules for **individuals**: same-day,
@@ -53,22 +58,34 @@ Solana (public RPC, read-only)
 - **Individuals only.** Each wallet and manual entry has an owner. Only `personal` is accepted; anything marked
   `business:<entity>` stops the pooling with an error that says why.
 - **Your secrets stay outside the repo.** Xero credentials and tokens live in `~/.ledgerform/` (mode 600).
+- **Basic commit gate.** `--commit` is refused, before Xero is contacted, while the pool does not match the holdings,
+  the latest ledger run's balance check against the chain did not pass (or there is no run), or there is an error not
+  tied to a held event. A dry run shows the gate's answer.
+- **Not yet built (run with care):** there is no lock, so never run two exports at once; there is no local record of
+  what was written, so a draft deleted in Xero is written again by the next `--commit`; and the Xero accounts and
+  tracking options the export needs are created without asking.
 
-## Quick start (against Xero's Demo Company)
+## First run
 
-Requires Node.js 22.5+ (uses the built-in `node:sqlite`).
+Requires Node.js 22.13 or later (it uses the built-in `node:sqlite`, which earlier versions do not have). Check with
+`node --version`. Nothing here needs Xero.
 
-```sh
-npm install
-npm test
+1. Install and check: `npm install`, then `npm test` (every test should pass; no network needed).
+2. Your wallets: `cp config/wallets.example.json config/wallets.json`, then replace each example address with one of
+   your own **public** wallet addresses. The example addresses are made up and are refused by name. Each lower-case key
+   becomes the wallet's label (e.g. `"main"` becomes `MAIN`); remove the keys you do not need and keep `owners` in step.
+3. Exchanges: `cp config/counterparties.example.json config/counterparties.json`. Its one exchange entry is a made-up
+   example: replace it with the address your exchange sends withdrawals from (from the exchange's own withdrawal
+   records), or empty the list (`"exchanges": {}`). Until you mark an entry `"confirmed": true`, the ledger summary
+   reminds you to check it.
+4. Read your wallets: `npm run build && npm run ledger`. This reads your public history, classifies and values each
+   transaction, and checks every balance against the chain ("Reconciliation PASS"). Run it again at any time: it only
+   adds what is new.
+5. Anything bought or sold off chain (on an exchange, or for pounds): write it in `config/manual-entries.json` (format
+   below) and add it with `npm run ledger -- --add-manual config/manual-entries.json`.
+6. The report: `npm run pool` writes the CGT report to `data/reports/` (Markdown and CSV) and prints it.
 
-cp config/wallets.example.json config/wallets.json             # put your own public addresses here
-cp config/counterparties.example.json config/counterparties.json
-npm run build && npm run ledger                                # sync, classify, value, reconcile
-npm run pool                                                   # CGT report in data/reports/
-```
-
-Xero:
+## Xero (optional, Demo Company only)
 
 1. In Xero, open the Demo Company (UK) (My Xero, then Try the Demo Company).
 2. Create your own app at developer.xero.com (auth code with PKCE, redirect `http://localhost:5051/callback`).
@@ -160,14 +177,35 @@ requests and DCA escrow), within dust tolerance; a mismatch is an error.
   The crypto collateral rule is not applied to them; only the USDC moving in and out is pooled.
 - `config/counterparties.json`: exchange withdrawal addresses (label them from the exchange's own records) and
   Jupiter Recurring co-signers.
-- Manual entries (off-chain purchases, exchange fees, rewards, sales for pounds as kind `sale_gbp`):
-  `npm run ledger -- --add-manual entries.json`.
+- Manual entries: see "Manual entries" below.
 - Small unrequested receipts are booked with no alert; more than 5 in a UK day, or over 0.001 SOL in a day in all, is
   a warning. Stored unknown transactions are classified again on every run, so a newer rule applies to them.
 - `config/accepted.json` (optional; copy `config/accepted.example.json`): unknown transactions you have checked, by
   full signature, with a reason. One that moved nothing (no coin, no fee paid by the wallet, not an escrow transaction)
   is then listed as accepted instead of as a warning; an entry for one that moved something is ignored and flagged.
   No file means an empty list; a badly formed one is treated as empty, with a warning.
+
+## Manual entries
+
+Coins bought, sold or held off chain (on an exchange, sold for pounds, moved on another chain) are recorded by hand in a
+JSON list; `config/manual-entries.example.json` is a made-up example. `--add-manual` checks every entry first and adds
+all of them or none: any problem is listed by entry id and field, and nothing is added. Adding the same id again
+updates that entry. In the report and in Xero, manual entries are shown under the label **CUSTODIAL** (coins held by
+someone else, such as an exchange, rather than in one of your wallets).
+
+| Field | Required | Meaning |
+|---|---|---|
+| `id` | yes | any text, unique (e.g. `"buy-1"`) |
+| `owner` | yes | `"personal"` (individuals only) |
+| `kind` | yes | `acquisition` (bought), `disposal` (sold or spent, with its value), `sale_gbp` (sold for pounds: the pounds go to personal funds), `swap_out` / `swap_in` (the two legs of a swap on another chain, sharing a `reference`), `other` (e.g. an exchange fee paid in a coin, valued at the market price) |
+| `ts` | yes | when, as whole Unix seconds (e.g. `1790000000`) |
+| `asset` | yes | the coin, e.g. `"SOL"`, `"USDC"`, `"POL"` |
+| `amount` | yes | a string; positive for coins received, negative for coins given (e.g. `"2"`, `"-1.5"`) |
+| `cost_gbp` | for `acquisition`, `swap_in` | what the coins cost, in pounds, as a string (e.g. `"150.00"`) |
+| `consideration_gbp` | for `disposal`, `sale_gbp`, `swap_out` | what was received, in pounds, as a string |
+| `location` | yes | where the coins were (e.g. `"Example Exchange"`) |
+| `reference` | for `swap_out`, `swap_in` | the same text on both legs |
+| `linked_deposits` | no | signatures of on-chain deposits that came from this purchase (run `npm run ledger` first, so they are in the ledger) |
 
 ## Tests
 
@@ -184,6 +222,9 @@ network access or Xero connection is needed. Covered:
 - reading Jupiter Perps events from their byte layout (made-up events): each field read back exactly, and an unknown
   event, a different length or a changed pinned byte refused;
 - journal balancing and the demo-only guard;
+- a new user's first steps: Xero tracking options from your own wallet labels (a wallet called `main`), the basic
+  commit gate, a newly found order escrow judged again in the same run, all-or-nothing manual entries (and the example
+  file), and clear messages for a made-up address or a report run before the ledger;
 - the changed check and corrections.
 
 ## Limits

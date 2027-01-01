@@ -8,7 +8,7 @@ import { matchAll } from "./pool/cgt.js";
 import { buildEvents, type ManualRow, type PriceAt, type TxRow } from "./pool/events.js";
 import { heldEvents } from "./pool/held.js";
 import { poolVsHoldings } from "./pool.js";
-import { closeReq, createReq, dec, inc, KIT_WALLET, limitOrder, liq, ptx } from "./perps-testkit.js";
+import { closeReq, createReq, dec, inc, KIT_WALLET, limitOrder, liq, ptx, USDC_CUSTODY, USDC_MINT_T } from "./perps-testkit.js";
 
 const T = 1797600000, H = 3600;
 const price: PriceAt = (t) => ({ gbp: t === "SOL" ? 100 : 0.8, source: "test" });
@@ -120,4 +120,19 @@ test("a liquidation: nothing comes back; the collateral is disposed of for nothi
   assert.deepEqual(b.errors, []);
   const d = disposedOf(b, sigOf(gone));
   assert.deepEqual(d.map((x) => [x.token, x.qty, x.proceeds]), [["SOL", 1_000_000_000, 0]]);
+});
+
+test("a USDC limit order filled by the keeper: the 100 USDC the order held becomes the short's collateral, and the close disposes of that USDC", () => {
+  const USD = (n: number) => BigInt(Math.round(n * 1e6));
+  const place = ptx("perps_limit_place", T, [["USDC", -USD(100), -80]], [limitOrder("PosU", "ReqU", 100_000_000, USDC_MINT_T, { side: 2, collCustody: USDC_CUSTODY })],
+    { walletPaidFee: false });
+  const fill = ptx("perps_open", T + 60, [], [inc({ pos: "PosU", side: 2, collCustody: USDC_CUSTODY, requestMint: USDC_MINT_T, sizeAfter: 300_000_000, sizeDelta: 300_000_000,
+    keeper: true, request: "ReqU", collTok: 100_000_000, collUsd: 100_000_000 }), closeReq("ReqU", 0, true, T)], { walletPaidFee: false });
+  const close = ptx("perps_close", T + 2 * H, [["USDC", USD(110), 88]], [dec({ pos: "PosU", side: 2, collCustody: USDC_CUSTODY, payoutMint: USDC_MINT_T, sizeAfter: 0,
+    sizeDelta: 300_000_000, collBefore: 100_000_000, collAfter: 0, pnl: 10_060_000, fee: 60_000 })]);
+  const b = buildEvents([fund, place, fill, close], lots, price);
+  assert.deepEqual(b.errors, []);
+  assert.deepEqual(b.events.filter((e) => e.signature === sigOf(place) || e.signature === sigOf(fill)).flatMap((e) => [...e.acqs, ...e.disps].filter((x) => !x.id.endsWith(":fee"))), [],
+    "placing or filling the order booked a disposal");
+  assert.deepEqual(disposedOf(b, sigOf(close)).map((d) => [d.token, d.qty]), [["USDC", 100_000_000]]);
 });

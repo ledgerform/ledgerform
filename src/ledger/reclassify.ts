@@ -34,3 +34,25 @@ export function recheckUnknowns(ledger: Ledger, ctx: Context, stats: { reworded:
   }
   return changed;
 }
+
+/** Judge again, in slot order, every stored transaction (of any wallet) whose raw transaction names one of `addresses`
+ *  (e.g. order escrows learned in this run), so a first run gives the same answer as a second. Saves a row only when
+ *  its type, rule or notes change; returns how many changed. */
+export function rejudgeTouching(ledger: Ledger, ctx: Context, addresses: string[]): number {
+  if (!addresses.length) return 0;
+  const want = new Set(addresses);
+  const rows = ledger.db.prepare(`SELECT t.signature, t.wallet, c.type, c.rule, c.notes FROM transactions t JOIN classifications c USING (signature, wallet)
+    ORDER BY t.slot, t.signature`).all() as { signature: string; wallet: string; type: string; rule: string; notes: string | null }[];
+  let changed = 0;
+  for (const r of rows) {
+    const raw = ledger.raw(r.signature) as { transaction?: { message?: { accountKeys?: ({ pubkey: string } | string)[] } } } | null;
+    const keys = (raw?.transaction?.message?.accountKeys ?? []).map((k) => (typeof k === "string" ? k : k.pubkey));
+    if (!keys.some((k) => want.has(k))) continue;
+    const x = extract(raw, r.wallet);
+    const c = classify(x, ctx);
+    if (c.type === r.type && c.rule === r.rule && (c.notes ?? null) === (r.notes ?? null)) continue;
+    ledger.saveTx(x, c);
+    changed++;
+  }
+  return changed;
+}

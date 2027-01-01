@@ -6,6 +6,7 @@ import { matchAll } from "./pool/cgt.js";
 import { buildEvents, type ManualRow, STOCK_PERP_FLAG, type TxRow } from "./pool/events.js";
 import { poolVsHoldings, walletPnl } from "./pool.js";
 import { dec, inc, ownedBy } from "./perps-testkit.js";
+import { fakeAddress } from "./testkit.js";
 /** Jupiter Perps events for a synthetic transaction (since per-position tracking, every perps transaction carries them). */
 const pev = (...events: ReturnType<typeof inc>[]) => ({ perps: { events: ownedBy(W, events), errors: [] as string[] } });
 
@@ -68,8 +69,9 @@ test("P&L by wallet separates crypto realised gains from stock-perp P&L", () => 
 });
 
 test("wallet config: 'scopes' is not a wallet; stock-perps labels are read from it", () => {
-  const cfg = { stocks: W, perps: "FakePerpsWa11et11111111111111111111111111", spot: "FakeSpotWa11et111111111111111111111111111", dca: "FakeDcaWa11et1111111111111111111111111111",
+  // made-up addresses that decode to 32 bytes, as a real address does (the config check now requires it)
+  const cfg = { stocks: fakeAddress("FakeStocksWa11et"), perps: fakeAddress("FakePerpsWa11et"), spot: fakeAddress("FakeSpotWa11et"), dca: fakeAddress("FakeDcaWa11et"),
     owners: { stocks: "personal" }, scopes: { _comment: "x", stocks: "stock-perps" } };
-  assert.equal(ownWallets(cfg)[W], "STOCKS");
+  assert.equal(ownWallets(cfg)[cfg.stocks], "STOCKS");
   assert.deepEqual([...stockPerpsLabels(cfg)], ["STOCKS"]);
 });

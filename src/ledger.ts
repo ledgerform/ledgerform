@@ -10,11 +10,12 @@ import { acceptable, acceptedNote, readAccepted, splitUnknowns } from "./ledger/
 import { classify, type Context } from "./ledger/classify.js";
 import { INDIVIDUALS_NOTICE } from "./notice.js";
 import { DATA_DIR, DB_FILE, loadCounterparties, loadWallets, MINTS, NATIVE_SOL, ownWallets, USDC_MINT, WSOL_MINT } from "./ledger/config.js";
-import { Ledger, units, type ManualEntry } from "./ledger/db.js";
+import { Ledger, units } from "./ledger/db.js";
+import { addManualEntries } from "./ledger/manual.js";
 import { extract } from "./ledger/extract.js";
 import { linkSponsoredSwaps } from "./ledger/sponsor.js";
 import { recLine, type RecRow, solRow } from "./ledger/reconcile.js";
-import { recheckUnknowns } from "./ledger/reclassify.js";
+import { recheckUnknowns, rejudgeTouching } from "./ledger/reclassify.js";
 import { pricesAt } from "./ledger/prices.js";
 import { type Valuation, valuationLine, valueMovements } from "./ledger/valuation.js";
 import { getBalance, getTokenBalances, getTransaction, newSignatures, rpcCalls } from "./ledger/solana.js";
@@ -23,23 +24,30 @@ const args = process.argv.slice(2);
 const has = (f: string) => args.includes(f);
 const log = (s: string) => console.log(`${new Date().toISOString()} ${s}`);
 
-const wallets = loadWallets() as ReturnType<typeof loadWallets> & { owners?: Record<string, string> };
-const own = ownWallets(wallets);
-const cp = loadCounterparties();
+/** A setup problem (config missing or wrong): its message only, no stack trace, exit 2. */
+function setup<T>(f: () => T): T {
+  try { return f(); } catch (e) {
+    const m = (e as NodeJS.ErrnoException).code === "ENOENT" ? `${(e as { path?: string }).path ?? "a config file"} is missing: copy the .example.json file next to it (see the README, First run)` : (e as Error).message;
+    console.error(m); process.exit(2);
+  }
+}
+const wallets = setup(() => loadWallets()) as ReturnType<typeof loadWallets> & { owners?: Record<string, string> };
+const own = setup(() => ownWallets(wallets));
+const cp = setup(() => loadCounterparties());
 const ledger = new Ledger(DB_FILE);
 const ownerOf = (label: string) => wallets.owners?.[label.toLowerCase()] ?? "personal";
 for (const [addr, label] of Object.entries(own)) ledger.upsertWallet(addr, label, ownerOf(label));
 
 // DCA order escrows learned from deposits become sub-accounts of their wallet: synced, reconciled, classified.
 const escrows: Record<string, { parent: string; inputMint: string }> = {};
-function addEscrows(): number {
-  let added = 0;
+function addEscrows(): string[] {
+  const added: string[] = [];
   // already-registered escrows first (kept even if a reclassify cleared dca_orders), with their existing labels
   for (const e of ledger.escrowWallets()) {
     if (escrows[e.address] || !own[e.parent]) continue;
     escrows[e.address] = { parent: e.parent, inputMint: e.inputMint ?? USDC_MINT };
     own[e.address] = e.label;
-    added++;
+    added.push(e.address);
   }
   for (const [order, o] of ledger.dcaOrders()) {
     if (escrows[order] || !own[o.wallet]) continue;
@@ -51,7 +59,7 @@ function addEscrows(): number {
     escrows[order] = { parent: o.wallet, inputMint: o.inputMint };
     own[order] = label;
     ledger.upsertWallet(order, label, ownerOf(parentLabel), o.wallet);
-    added++;
+    added.push(order);
   }
   return added;
 }
@@ -213,9 +221,12 @@ function summary(newTxs: { sig: string; wallet: string }[], rec: RecRow[], val: 
 async function main(): Promise<number> {
   const mi = args.indexOf("--add-manual");
   if (mi >= 0) {
-    const entries = JSON.parse(fs.readFileSync(args[mi + 1] ?? "", "utf8")) as ManualEntry[];
-    for (const e of entries) ledger.upsertManual(e);
-    log(`manual entries upserted: ${entries.map((e) => e.id).join(", ")}`);
+    const file = args[mi + 1] ?? "";
+    let entries: unknown;
+    try { entries = JSON.parse(fs.readFileSync(file, "utf8")); } catch (e) {
+      console.error(`Cannot read the manual entries file "${file}": ${(e as Error).message}. Nothing was added.`); return 1;
+    }
+    try { log(`manual entries added or updated: ${addManualEntries(ledger, entries).join(", ")}`); } catch (e) { console.error((e as Error).message); return 1; }
     return 0;
   }
 
@@ -224,7 +235,15 @@ async function main(): Promise<number> {
   if (has("--reclassify")) log(`reclassified ${reclassify()} stored transaction rows`);
   let newTxs = await sync();
   // a deposit seen in this run may have revealed a new order escrow: sync its history too (bounded)
-  for (let pass = 0; pass < 3 && addEscrows() > 0; pass++) { log("new DCA escrow(s) found; syncing them"); newTxs = [...newTxs, ...await sync()]; }
+  // and the transactions already stored that touch it are judged again now, so a first run gives the same answer as a second
+  for (let pass = 0; pass < 3; pass++) {
+    const found = addEscrows();
+    if (!found.length) break;
+    log("new DCA escrow(s) found; syncing them");
+    newTxs = [...newTxs, ...await sync()];
+    const again = rejudgeTouching(ledger, context(), found);
+    if (again) log(`new DCA escrow(s): ${again} stored classification(s) judged again`);
+  }
   const relinked = relinkSponsored();
   if (relinked) log(`sponsored swaps: ${relinked} classification(s) linked or unlinked`);
   // stored unknowns are classified again every run (a rule added since may now apply, e.g. small unrequested receipts)

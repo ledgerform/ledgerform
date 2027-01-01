@@ -95,6 +95,12 @@ export function poolFrom(txs: TxRow[], manual: ManualRow[], priceAt: PriceAt, op
     provisional: provisionalReason(events, held) };
 }
 
+/** The ledger database, read-only. No database yet (the ledger has not run): a clear message, and nothing is created. */
+export function openLedgerReadOnly(file: string = DB_FILE): DatabaseSync {
+  if (!fs.existsSync(file)) throw new Error(`No ledger yet (${path.relative(process.cwd(), file) || file} does not exist): run \`npm run ledger\` first; it reads your wallets and creates it.`);
+  return new DatabaseSync(file, { readOnly: true });
+}
+
 export function runPool(db: DatabaseSync) {
   let stock = new Set<string>();
   try { stock = stockPerpsLabels(); } catch { /* no config (e.g. tests): no stock-perp wallets */ }
@@ -229,7 +235,7 @@ export const reportMarkdown = (r: PoolResult, stamp = new Date().toISOString().s
 export const reportCsv = (r: PoolResult) => renderReport(r, "").csv.replace(/\n$/, "").split("\n");
 
 function main() {
-  const db = new DatabaseSync(DB_FILE, { readOnly: true });
+  const db = openLedgerReadOnly();
   const r = runPool(db);
   db.close();
   const { md, csv, perpsCsv } = renderReport(r, new Date().toISOString().slice(0, 16));
@@ -242,4 +248,6 @@ function main() {
   console.log(md);
 }
 
-if (process.argv[1] && fs.realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) main();
+if (process.argv[1] && fs.realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  try { main(); } catch (e) { console.error((e as Error).message); process.exit(2); }
+}

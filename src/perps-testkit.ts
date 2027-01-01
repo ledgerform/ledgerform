@@ -19,13 +19,13 @@ export const ownedBy = (owner: string, events: PerpsEvent[]): PerpsEvent[] => ev
 
 /** An increase: instant (by the wallet), or filled by the keeper from a request. */
 export function inc(o: { pos: string; sizeAfter: number; sizeDelta: number; collUsd?: number; collTok?: number; price?: number; fee?: number; side?: number;
-  mint?: string; openTime?: number; owner?: string; request?: string; keeper?: boolean; collCustody?: string }): PerpsEvent {
+  mint?: string; openTime?: number; owner?: string; request?: string; keeper?: boolean; collCustody?: string; requestMint?: string }): PerpsEvent {
   const mint = o.mint ?? SOL_MINT;
   const f: Record<string, unknown> = { position: o.pos, side: o.side ?? 1, marketCustody: `custody-${mint}`, collCustody: o.collCustody ?? `custody-${mint}`,
     sizeUsdAfter: big(o.sizeAfter), marketMint: mint, owner: o.owner ?? KIT_WALLET, pool: "pool", sizeUsd: big(o.sizeDelta),
     collUsd: big(o.collUsd ?? Math.floor(o.sizeDelta / 2)), collTokens: big(o.collTok ?? 0), price: big(o.price ?? 150_000_000), slippagePrice: 0n,
     feeTokens: 0n, feesUsd: big(o.fee ?? 50_000), time: big(o.openTime ?? T), referrer: null, openCloseFeeUsd: 0n, borrowFeeUsd: 0n, impactFeeUsd: 0n };
-  if (o.keeper) Object.assign(f, { request: o.request ?? "req", requestMint: mint, change: 1, requestKind: 1, requestCollateral: big(o.collTok ?? 0) });
+  if (o.keeper) Object.assign(f, { request: o.request ?? "req", requestMint: o.requestMint ?? mint, change: 1, requestKind: 1, requestCollateral: big(o.collTok ?? 0) });
   return { name: o.keeper ? "IncreasePositionEvent" : "InstantIncreasePositionEvent", f };
 }
 
@@ -38,17 +38,18 @@ export function poolSwap(o: { receiving: string; dispensing: string; amountIn: n
 
 /** A decrease: instant (by the wallet), or by the keeper (e.g. a TP/SL). sizeAfter 0 = a full close. */
 export function dec(o: { pos: string; sizeAfter: number; sizeDelta: number; collBefore: number; collAfter: number; pnl?: number; profit?: boolean; price?: number;
-  entry?: number; fee?: number; side?: number; mint?: string; openTime?: number; owner?: string; keeper?: boolean; request?: string; payout?: number }): PerpsEvent {
+  entry?: number; fee?: number; side?: number; mint?: string; openTime?: number; owner?: string; keeper?: boolean; request?: string; payout?: number;
+  collCustody?: string; payoutMint?: string }): PerpsEvent {
   // what the program pays out = collateral before - after + result - fees; override to test the check
   const payout = o.payout ?? o.collBefore - o.collAfter + ((o.profit ?? true) ? 1 : -1) * (o.pnl ?? 0) - (o.fee ?? 60_000);
   const mint = o.mint ?? SOL_MINT;
-  const f: Record<string, unknown> = { position: o.pos, side: o.side ?? 1, marketCustody: `custody-${mint}`, collCustody: `custody-${mint}`,
+  const f: Record<string, unknown> = { position: o.pos, side: o.side ?? 1, marketCustody: `custody-${mint}`, collCustody: o.collCustody ?? `custody-${mint}`,
     sizeUsdAfter: big(o.sizeAfter), marketMint: mint, profit: o.profit ?? true, pnlUsd: big(o.pnl ?? 0), owner: o.owner ?? KIT_WALLET, pool: "pool",
     sizeUsd: big(o.sizeDelta), paidOutUsd: big(Math.max(0, payout)), paidOutTokens: 0n, price: big(o.price ?? 155_000_000), slippagePrice: 0n, feesUsd: big(o.fee ?? 60_000),
     time: big(o.openTime ?? T), referrer: null, openCloseFeeUsd: 0n, borrowFeeUsd: 0n, impactFeeUsd: 0n,
     collUsdBefore: big(o.collBefore), collUsdAfter: big(o.collAfter), positionOpened: big(o.openTime ?? T), entryPrice: big(o.entry ?? 150_000_000) };
   if (o.keeper) Object.assign(f, { request: o.request ?? "req", requestMint: SOL_MINT, change: 2, requestKind: 2 });
-  else f.payoutMint = mint;
+  else f.payoutMint = o.payoutMint ?? mint;
   return { name: o.keeper ? "DecreasePositionEvent" : "InstantDecreasePositionEvent", f };
 }
 
@@ -66,9 +67,9 @@ export function tpsl(pos: string, request: string): PerpsEvent {
     collCustody: `custody-${SOL_MINT}`, request, requestMint: SOL_MINT, sizeUsd: 0n, collateral: 0n, whole: true, time: big(T) } };
 }
 /** A limit order placed, with `collateralLamports` of the collateral coin held by the order. */
-export function limitOrder(pos: string, request: string, collateralLamports: number, mint = SOL_MINT): PerpsEvent {
-  return { name: "InstantCreateLimitOrderEvent", f: { owner: KIT_WALLET, pool: "pool", position: pos, side: 1, marketMint: SOL_MINT, marketCustody: `custody-${SOL_MINT}`,
-    collMint: mint, collCustody: `custody-${mint}`, request, requestMint: mint, sizeUsd: 100_000_000n, collateral: big(collateralLamports), time: big(T) } };
+export function limitOrder(pos: string, request: string, collateralLamports: number, mint = SOL_MINT, o: { side?: number; collCustody?: string } = {}): PerpsEvent {
+  return { name: "InstantCreateLimitOrderEvent", f: { owner: KIT_WALLET, pool: "pool", position: pos, side: o.side ?? 1, marketMint: SOL_MINT, marketCustody: `custody-${SOL_MINT}`,
+    collMint: mint, collCustody: o.collCustody ?? `custody-${mint}`, request, requestMint: mint, sizeUsd: 100_000_000n, collateral: big(collateralLamports), time: big(T) } };
 }
 /** A request closed (filled, or cancelled); createdAt = the request's creation time the program appends. */
 export function closeReq(request: string, amount = 0, executed = false, createdAt?: number): PerpsEvent {

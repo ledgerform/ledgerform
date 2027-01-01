@@ -1,0 +1,5 @@
+[
+  { "_comment": "Made-up example. Copy to config/manual-entries.json, replace with your own entries, then: npm run ledger -- --add-manual config/manual-entries.json" },
+  { "id": "buy-1", "owner": "personal", "kind": "acquisition", "ts": 1790000000, "asset": "SOL", "amount": "2", "cost_gbp": "150.00", "location": "Example Exchange" },
+  { "id": "sell-1", "owner": "personal", "kind": "sale_gbp", "ts": 1795000000, "asset": "SOL", "amount": "-1", "consideration_gbp": "90.00", "location": "Example payment app" }
+]
