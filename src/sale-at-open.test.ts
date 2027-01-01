@@ -82,3 +82,24 @@ test("the report says the sale at open is for an accountant to confirm", () => {
   const md = reportMarkdown(poolFrom([fund, o, c], lots, price)).join("\n");
   assert.match(md, /accountant to confirm/);
 });
+
+// ---- the Xero export: a sale-at-open journal waits while its trade's close is in Xero as first booked
+//      (written after the code, in its own commit: not seen to fail first) ----
+
+test("the export: an open's sale-at-open journal waits while its close is in Xero as first booked; once Xero holds the close as built, it goes through", async () => {
+  const { buildEventJournals, waitingForCorrection, refForEvent } = await import("./xero/event-journals.js");
+  const o = { ...openUsdc("PosW"), signature: "SynOpenWaitAAAA" };          // references come from the first 12 characters
+  const c = ptx("perps_close", T + H, [["SOL", SOL(0.45), 45]], [dec({ pos: "PosW", sizeAfter: 0, sizeDelta: 120_000_000, collBefore: 40_000_000, collAfter: 0, openTime: T })],
+    { signature: "SynCloseWaitBBB" });
+  const p = poolFrom([fund, o, c], lots, price);
+  const journals = buildEventJournals(p.events, p.rows);
+  const openRef = refForEvent(p.events.find((e) => e.signature === o.signature)!), closeRef = refForEvent(p.events.find((e) => e.signature === c.signature)!);
+  const codes = { SOL_HOLD: "SOLHT", USDC_HOLD: "USDCHT", POL_HOLD: "POLHT", GAINLOSS: "SOLGT", FUNDING: "850" } as never;
+  const asBuilt = journals.find((j) => j.ref === closeRef)!.lines.map((l) => ({ code: (codes as Record<string, string>)[l.acct]!, pence: l.pence, option: l.option }));
+  const firstBooked = asBuilt.map((l) => ({ ...l, pence: l.code === "SOLGT" ? l.pence + 100 : l.code === "SOLHT" && l.pence < 0 ? l.pence - 100 : l.pence }));
+  const run = (lines: typeof asBuilt) => waitingForCorrection({ events: p.events, sales: p.perpsSalesAtOpen, closes: p.perpsCloses, journals,
+    xero: [{ ref: closeRef, status: "DRAFT", narration: closeRef, lines }], codes });
+  assert.deepEqual(run(firstBooked).map((w) => w.ref), [openRef]);
+  assert.match(run(firstBooked)[0]!.why, /needs a correction first/);
+  assert.deepEqual(run(asBuilt), []);
+});
