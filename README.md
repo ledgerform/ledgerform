@@ -138,6 +138,8 @@ network access or Xero connection is needed. Covered:
 - ingestion and classification of each transaction type;
 - each matching rule: same-day priority, 30-day incl. the day-31 boundary, Section 104 average;
 - the perps collateral and escrow rules;
+- reading Jupiter Perps events from their byte layout (made-up events): each field read back exactly, and an unknown
+  event, a different length or a changed pinned byte refused;
 - journal balancing and the demo-only guard;
 - the changed check and corrections.
 
