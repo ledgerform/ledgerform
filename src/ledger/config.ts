@@ -23,7 +23,10 @@ export const MINTS: Record<string, { symbol: string; decimals: number }> = {
   [NATIVE_SOL]: { symbol: "SOL", decimals: 9 },
   So11111111111111111111111111111111111111112: { symbol: "wSOL", decimals: 9 },
   EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v: { symbol: "USDC", decimals: 6 },
+  // USDT, BTC and ETH: the mints and decimals Jupiter Perps' custody accounts hold (read on chain; pool/coins.ts)
   Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB: { symbol: "USDT", decimals: 6 },
+  "3NZ9JMVBmGAqocybic2c7LQCJScmgsAZ6vQqTDzcqmJh": { symbol: "BTC", decimals: 8 },
+  "7vfCXTUXx5WJV5JADk17DUJ4ksgau7utNKj4b963voxs": { symbol: "ETH", decimals: 8 },
 };
 export const USDC_MINT = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
 export const WSOL_MINT = "So11111111111111111111111111111111111111112";

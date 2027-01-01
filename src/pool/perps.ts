@@ -5,6 +5,7 @@
 // Quantities of collateral stay as today: the tokens that left the wallet when the position was opened or increased.
 import type { PerpsEvent } from "../ledger/perps-events.js";
 import type { Token } from "./cgt.js";
+import { coinOfMint, JUPITER_CUSTODIES } from "./coins.js";
 
 export const PERPS_FLAG = "treatment to be confirmed by an accountant";
 /** A partial close's payout must equal collateral before - after + result - fees within this (USD, 6 decimals = $0.01). */
@@ -34,7 +35,7 @@ export interface Req {
   closedSig: string | null;
 }
 /** The pooled token for a coin name, or null if we do not pool it. */
-export const tokenOfCoin = (coin: string): Token | null => (coin === "SOL" ? "SOL" : coin === "USDC" ? "USDC" : null);
+export const tokenOfCoin = (coin: string): Token | null => (["SOL", "USDC", "BTC", "ETH", "USDT"].includes(coin) ? coin as Token : null);
 export interface PerpsClose {
   eventId: string; date: string; wallet: string; signature: string; position: string; trade: number; market: string; side: string;
   sizeUsd: number; entryPrice: number; exitPrice: number; feesUsd: number; resultBeforeFeesUsd: number; resultAfterFeesUsd: number;
@@ -60,12 +61,8 @@ const MARKETS: Record<string, string> = {
 export const marketOf = (mint: string) => MARKETS[mint] ?? `mint ${mint.slice(0, 6)}…`;
 /** Transaction types the classifier gives Perps activity; such transactions are then handled by their events. */
 export const PERPS_TYPES = new Set(["perps_open", "perps_collateral", "perps_close", "perps_tpsl", "perps_limit_place", "perps_request_cancel"]);
-/** Collateral custodies of Jupiter Perps (shorts post stablecoin collateral): Jupiter's public pool accounts. */
-const CUSTODY_COIN: Record<string, string> = {
-  "7xS2gz2bTp3fwCC7knJvUWTEU9Tycczu6VhJYKgi1wdz": "SOL",
-  G18jKKXQwBbrHeiK3C9MRXhkHsLHf7XgCSisykV46EZa: "USDC",
-  "4vkNeXiYEUizLdrpdPS1eC2mccyM4NUPRtERrk6ZETkk": "USDT",
-};
+/** Custodies of Jupiter Perps and the coin each holds, as read from Jupiter's pool account on chain (pool/coins.ts). */
+const CUSTODY_COIN: Record<string, string> = JUPITER_CUSTODIES;
 /** The position's collateral coin: the market's own coin when collateral and market share a custody (a long),
  *  else the collateral custody's coin. */
 export function collateralCoinOf(e: PerpsEvent, mint: string): string {
@@ -80,8 +77,8 @@ export function coinOfCustody(custody: string, increase: PerpsEvent): string {
   return CUSTODY_COIN[custody] ?? `custody ${short(custody)}`;
 }
 export const sideOf = (s: number) => (s === 1 ? "long" : s === 2 ? "short" : `side ${s}`);
-export const tokenOfMint = (mint: string): Token | null =>
-  mint === "So11111111111111111111111111111111111111112" ? "SOL" : mint === "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v" ? "USDC" : null;
+/** The pooled coin of an exact mint (SOL, USDC, BTC, ETH, USDT), or null: any other version of a coin is not pooled. */
+export const tokenOfMint = (mint: string): Token | null => (mint === "SOL" ? null : coinOfMint(mint));
 export const usd = (v: unknown) => Number(v ?? 0) / 1e6;
 export const big = (v: unknown) => (typeof v === "bigint" ? v : BigInt(Number(v ?? 0)));
 export const short = (k: string) => `${k.slice(0, 4)}…${k.slice(-4)}`;

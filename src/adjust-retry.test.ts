@@ -27,7 +27,7 @@ const lots: ManualRow[] = [
   { id: "lotUsdc", kind: "acquisition", ts: T0 - 90 * DAY, asset: "USDC", amount: "1000", costGbp: 780, location: "Coinbase" }];
 const sale = tx("SaleS001", "swap", T0, [["SOL", -1_000_000_000n, -150], ["USDC", 190_000_000n, 148.2]]);
 const badBuy = tx("BadBuy01", "swap", T0 + 6 * 3600, [["BONK", -5_000_000_000n, null], ["SOL", 1_000_000_000n, 150]]);
-const CODES: Record<Acct, string> = { SOL_HOLD: "SOLHT", USDC_HOLD: "USDCHT", POL_HOLD: "POLHT", GAINLOSS: "SOLGT", FUNDING: "SUSP" };
+const CODES: Record<Acct, string> = { SOL_HOLD: "SOLHT", USDC_HOLD: "USDCHT", POL_HOLD: "POLHT", BTC_HOLD: "BTCHT", ETH_HOLD: "ETHHT", USDT_HOLD: "USDTHT", GAINLOSS: "SOLGT", FUNDING: "SUSP" };
 const asDemo = (j: EvJournal, shiftPence = 0): DemoLine[] => j.lines.map((l, i) => ({ code: CODES[l.acct], pence: l.pence + (i === 0 ? shiftPence : i === j.lines.length - 1 ? -shiftPence : 0), option: l.option }));
 
 /** Xero as it stands: every journal of the clean build is there, the sale was posted 50p off and an ADJ corrected it. */

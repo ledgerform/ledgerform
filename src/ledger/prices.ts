@@ -82,19 +82,35 @@ async function kraken(pair: string, minute: number): Promise<Quote | null> {
   return { price: Number(row[4]), source: `kraken:${pair}:1m@${row[0]}` };
 }
 
-export interface PriceRow { ts: number; solUsd: number | null; solGbp: number | null; usdcGbp: number | null; gbpUsd: number | null; source: string }
+/** A stored price row. BTC, ETH and USDT are only present when they were asked for. */
+export interface PriceRow { ts: number; solUsd: number | null; solGbp: number | null; usdcGbp: number | null; gbpUsd: number | null; source: string;
+  btcGbp?: number | null; ethGbp?: number | null; usdtGbp?: number | null }
+/** Coins with a GBP price in a price row. */
+export type PricedCoin = "SOL" | "USDC" | "BTC" | "ETH" | "USDT";
+/** BTC, ETH and USDT: Coinbase one-minute GBP candles only (BTC-GBP, ETH-GBP, USDT-GBP), no fallback. */
+export type ExtraCoin = "BTC" | "ETH" | "USDT";
+export const EXTRA_COINS: ExtraCoin[] = ["BTC", "ETH", "USDT"];
+/** the source key of a coin's GBP price ("BTC_GBP=coinbase:BTC-GBP:1m@…") */
+export const priceKey = (c: PricedCoin) => `${c}_GBP`;
+/** a coin's GBP price in a row (null or missing = none) */
+export const gbpOf = (p: PriceRow, c: PricedCoin): number | null =>
+  (c === "SOL" ? p.solGbp : c === "USDC" ? p.usdcGbp : c === "BTC" ? p.btcGbp : c === "ETH" ? p.ethGbp : p.usdtGbp) ?? null;
+/** a copy of the row with a coin's GBP price set */
+export const withGbp = (p: PriceRow, c: PricedCoin, v: number | null): PriceRow =>
+  ({ ...p, ...(c === "SOL" ? { solGbp: v } : c === "USDC" ? { usdcGbp: v } : c === "BTC" ? { btcGbp: v } : c === "ETH" ? { ethGbp: v } : { usdtGbp: v }) });
 
-/** Prices at a minute. `until` (epoch ms): no call is started after it; what is left is recorded "not tried". */
-export async function pricesAt(ts: number, until = Infinity): Promise<PriceRow> {
+/** Prices at a minute. `until` (epoch ms): no call is started after it; what is left is recorded "not tried". `coins`:
+ *  the extra coins (BTC, ETH, USDT) to ask for as well; SOL and USDC are always asked for. */
+export async function pricesAt(ts: number, until = Infinity, coins: ExtraCoin[] = []): Promise<PriceRow> {
   deadline = until;
-  try { return await pricesAtMinute(ts); } finally { deadline = Infinity; }
+  try { return await pricesAtMinute(ts, coins); } finally { deadline = Infinity; }
 }
 
-async function pricesAtMinute(ts: number): Promise<PriceRow> {
+async function pricesAtMinute(ts: number, coins: ExtraCoin[]): Promise<PriceRow> {
   const minute = ts - (ts % 60);
   const sources: string[] = [];
-  const rej: Record<string, string[]> = { SOL_USD: [], SOL_GBP: [], USDC_GBP: [], GBPUSD: [] };
-  const down: Record<string, string[]> = { SOL_USD: [], SOL_GBP: [], USDC_GBP: [], GBPUSD: [] };
+  const rej: Record<string, string[]> = { SOL_USD: [], SOL_GBP: [], USDC_GBP: [], GBPUSD: [], BTC_GBP: [], ETH_GBP: [], USDT_GBP: [] };
+  const down: Record<string, string[]> = { SOL_USD: [], SOL_GBP: [], USDC_GBP: [], GBPUSD: [], BTC_GBP: [], ETH_GBP: [], USDT_GBP: [] };
   const late: Record<string, boolean> = {};
   /** a source that cannot be reached is recorded, not thrown: the run goes on and the next run asks again */
   const reach = async (key: string, what: string, f: () => Promise<Quote | null>): Promise<Quote | null> => {
@@ -126,31 +142,41 @@ async function pricesAtMinute(ts: number): Promise<PriceRow> {
   if (!usdcGbp) { const f = await fx(); if (f) usdcGbp = { price: 1 / f.price, source: `derived:1/${f.source}` }; }
   note("USDC_GBP", usdcGbp, ["USDC_GBP", "GBPUSD"]);
 
+  // BTC, ETH, USDT: Coinbase one-minute GBP candles only, the same 10-minute limit
+  const extra: Partial<Record<ExtraCoin, number | null>> = {};
+  for (const c of [...new Set(coins)]) {
+    const key = priceKey(c);
+    const q = fresh(await reach(key, `coinbase_${c}-GBP`, () => coinbase(`${c}-GBP`, minute)), minute, rej[key]!);
+    note(key, q, [key]);
+    extra[c] = q?.price ?? null;
+  }
+
   return {
     ts: minute,
     solUsd: solUsd?.price ?? null,
     solGbp: solGbp?.price ?? null,
     usdcGbp: usdcGbp?.price ?? null,
     gbpUsd: (gbpUsd as Quote | null)?.price ?? null,
+    ...("BTC" in extra ? { btcGbp: extra.BTC } : {}), ...("ETH" in extra ? { ethGbp: extra.ETH } : {}), ...("USDT" in extra ? { usdtGbp: extra.USDT } : {}),
     source: sources.join(" "),
   };
 }
 
 const partOf = (p: PriceRow, key: string) => new RegExp(`(?:^|\\s)${key}=(\\S+)`).exec(p.source)?.[1];
 
-/** Whether a stored price row has SOL / USDC, or which kind of missing it is. */
-export function priceStatus(p: PriceRow, token: "SOL" | "USDC"): "ok" | "unreachable" | "no price" | "not tried" {
-  const part = partOf(p, token === "SOL" ? "SOL_GBP" : "USDC_GBP");
+/** Whether a stored price row has the coin's GBP price, or which kind of missing it is (never asked = "no price"). */
+export function priceStatus(p: PriceRow, token: PricedCoin): "ok" | "unreachable" | "no price" | "not tried" {
+  const part = partOf(p, priceKey(token));
   if (part?.startsWith("none(unreachable")) return "unreachable";
   if (part?.startsWith("none(not_tried")) return "not tried";
-  return (token === "SOL" ? p.solGbp : p.usdcGbp) == null || !part || part.startsWith("none") ? "no price" : "ok";
+  return gbpOf(p, token) == null || !part || part.startsWith("none") ? "no price" : "ok";
 }
 
-/** The GBP price of SOL or USDC from a stored price row, only if its candle is within MAX_PRICE_AGE_MIN of `ts`
+/** The GBP price of a coin from a stored price row, only if its candle is within MAX_PRICE_AGE_MIN of `ts`
  *  (the transaction time). The source names the candle; ageMin is how many minutes away it was. */
-export function quoteFor(p: PriceRow, token: "SOL" | "USDC", ts: number): { gbp: number; source: string; ageMin: number } | null {
-  const gbp = token === "SOL" ? p.solGbp : p.usdcGbp;
-  const key = token === "SOL" ? "SOL_GBP" : "USDC_GBP";
+export function quoteFor(p: PriceRow, token: PricedCoin, ts: number): { gbp: number; source: string; ageMin: number } | null {
+  const gbp = gbpOf(p, token);
+  const key = priceKey(token);
   const src = partOf(p, key);
   if (gbp == null || !src || src.startsWith("none")) return null;
   const ageMin = candleAgeMin(src, ts);

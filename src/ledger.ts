@@ -14,6 +14,7 @@ import { Ledger, units, type ManualEntry } from "./ledger/db.js";
 import { extract } from "./ledger/extract.js";
 import { linkSponsoredSwaps } from "./ledger/sponsor.js";
 import { recLine, type RecRow, solRow } from "./ledger/reconcile.js";
+import { recheckUnknowns } from "./ledger/reclassify.js";
 import { pricesAt } from "./ledger/prices.js";
 import { type Valuation, valuationLine, valueMovements } from "./ledger/valuation.js";
 import { getBalance, getTokenBalances, getTransaction, newSignatures, rpcCalls } from "./ledger/solana.js";
@@ -91,7 +92,7 @@ function reclassify(): number {
 }
 
 /** Values movements, retrying every missing price within the run's time limit (ledger/valuation.ts). */
-const value = () => valueMovements(ledger, (ts, until) => pricesAt(ts, until));
+const value = () => valueMovements(ledger, (ts, until, coins) => pricesAt(ts, until, coins));
 
 /** Link sponsored swaps (loan + swap + repayment) per wallet. Each candidate row is classified on its own again first,
  *  so a link that no longer holds (e.g. a second possible match arrived) goes back to its own classification. */
@@ -100,7 +101,7 @@ function relinkSponsored(): number {
   for (const addr of Object.keys(own)) {
     if (escrows[addr]) continue;
     const sigs = ledger.db.prepare(`SELECT t.signature, c.type, c.link FROM transactions t JOIN classifications c USING (signature, wallet)
-      WHERE t.wallet = ? AND c.type IN ('unknown', 'swap', 'sponsor_loan', 'sponsor_repay') ORDER BY t.slot, t.signature`).all(addr) as
+      WHERE t.wallet = ? AND c.type IN ('unknown', 'small_receipt', 'swap', 'sponsor_loan', 'sponsor_repay') ORDER BY t.slot, t.signature`).all(addr) as
       { signature: string; type: string; link: string | null }[];
     const rows = sigs.flatMap((r) => { const tx = ledger.raw(r.signature); if (!tx) return [];
       const x = extract(tx, addr); return [{ x, c: classify(x, context()), stored: r }]; });
@@ -226,6 +227,9 @@ async function main(): Promise<number> {
   for (let pass = 0; pass < 3 && addEscrows() > 0; pass++) { log("new DCA escrow(s) found; syncing them"); newTxs = [...newTxs, ...await sync()]; }
   const relinked = relinkSponsored();
   if (relinked) log(`sponsored swaps: ${relinked} classification(s) linked or unlinked`);
+  // stored unknowns are classified again every run (a rule added since may now apply, e.g. small unrequested receipts)
+  const rechecked = recheckUnknowns(ledger, context());
+  if (rechecked) log(`unknowns classified again: ${rechecked} now recognised`);
   const val = await value();
   let rec = await reconcile();
   if (!rec.every((r) => r.pass)) {

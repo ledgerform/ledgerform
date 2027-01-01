@@ -2,8 +2,9 @@
 import type { DatabaseSync } from "node:sqlite";
 import { INDIVIDUALS_NOTICE } from "../notice.js";
 import { PERPS_PROGRAM, perpsEventsOf } from "../ledger/perps-events.js";
-import { quoteFor } from "../ledger/prices.js";
+import { type PriceRow, quoteFor } from "../ledger/prices.js";
 import type { Token } from "./cgt.js";
+import { coinOfMint } from "./coins.js";
 import type { ManualRow, PriceAt, TxRow } from "./events.js";
 
 const NATIVE_MINT = "So11111111111111111111111111111111111111112";
@@ -49,18 +50,29 @@ export function readTxs(db: DatabaseSync): TxRow[] {
   // each leg's stored GBP value is used only if the candle behind it is within 10 minutes of the transaction
   const hasRaw = (db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'raw_tx'").all() as unknown[]).length > 0;
   const rawOf = hasRaw ? db.prepare("SELECT json FROM raw_tx WHERE signature = ?") : null;
-  const legs = db.prepare(`SELECT m.symbol, m.delta_raw, m.gbp_value, p.ts AS p_ts, p.sol_gbp, p.usdc_gbp, p.source AS p_source
+  const extraCols = priceExtraCols(db);
+  const legs = db.prepare(`SELECT m.mint, m.symbol, m.delta_raw, m.gbp_value, p.ts AS p_ts, p.sol_gbp, p.usdc_gbp, ${extraCols} p.source AS p_source
     FROM movements m LEFT JOIN prices p ON p.ts = m.price_ts WHERE m.signature = ? AND m.wallet = ?`);
   return rows.map((r) => {
     if (r.owner !== "personal") throw new Error(`wallet ${r.label} is marked ${r.owner}: refused. ${INDIVIDUALS_NOTICE}`);
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const ls = (legs.all(r.signature, r.wallet) as any[]).map((l) => {
-      const tok = l.symbol === "SOL" || l.symbol === "wSOL" ? "SOL" : l.symbol === "USDC" ? "USDC" : null;
-      const q = tok && l.p_ts != null ? quoteFor({ ts: l.p_ts, solUsd: null, solGbp: l.sol_gbp, usdcGbp: l.usdc_gbp, gbpUsd: null, source: l.p_source ?? "" }, tok, Number(r.block_time)) : null;
+      // the coin by its exact mint (a row stored under an older label is still recognised); any other mint keeps its symbol
+      const coin = coinOfMint(l.mint);
+      const tok = coin && coin !== "POL" ? coin : null;
+      const symbol = tok && l.symbol !== "wSOL" ? tok : l.symbol as string;
+      const q = tok && l.p_ts != null ? quoteFor(priceRowOf({ ...l, ts: l.p_ts, source: l.p_source }), tok, Number(r.block_time)) : null;
       const ok = l.gbp_value !== null && q !== null;
-      return { symbol: l.symbol as string, deltaRaw: BigInt(l.delta_raw), gbp: ok ? Number(l.gbp_value) : null,
+      return { symbol, deltaRaw: BigInt(l.delta_raw), gbp: ok ? Number(l.gbp_value) : null,
         ...(q ? { priceSource: `${q.source} (${q.ageMin} min away)` } : {}) };
     });
+    // a swap: the fee the wallet or website took (the coin received, paid to an account that did nothing else)
+    let walletFee: TxRow["walletFee"];
+    if (r.type === "swap" && rawOf) {
+      const raw = rawOf.get(r.signature) as { json: string } | undefined;
+      const f = raw ? walletSwapFee(JSON.parse(raw.json), r.wallet) : null;
+      if (f) walletFee = { symbol: coinOfMint(f.mint) ?? f.mint.slice(0, 6), raw: f.raw };
+    }
     // Jupiter Perps: the transaction's events, read from the stored raw transaction (ledger/perps-events.ts)
     let perps: TxRow["perps"];
     if (String(r.programs ?? "").includes(PERPS_PROGRAM)) {
@@ -78,6 +90,7 @@ export function readTxs(db: DatabaseSync): TxRow[] {
       if (oc.length) ownClosed = oc;
     }
     return { signature: r.signature, wallet: r.wallet, label: r.label, type: r.type, blockTime: Number(r.block_time), ...(perps ? { perps } : {}), ...(ownClosed ? { ownClosed } : {}),
+      ...(walletFee ? { walletFee } : {}),
       feeLamports: Number(r.fee_lamports), walletPaidFee: r.fee_payer === r.wallet, legs: ls, escrowOf: r.parent ?? undefined,
       ...(r.link ? { link: JSON.parse(r.link) } : {}) };
   });
@@ -96,16 +109,58 @@ export function readManual(db: DatabaseSync): ManualRow[] {
  *  records the candle and how many minutes away it was. */
 export function priceLookup(db: DatabaseSync): PriceAt {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const ps = db.prepare("SELECT ts, sol_gbp, usdc_gbp, source FROM prices ORDER BY ts").all() as any[];
+  const ps = db.prepare(`SELECT ts, sol_gbp, usdc_gbp, ${priceExtraCols(db)} source FROM prices ORDER BY ts`).all() as any[];
   return (token: Token, ts: number) => {
-    if (token !== "SOL" && token !== "USDC") return null;
+    if (token === "POL") return null;                      // POL is never given a market price here
     let best: { gbp: number; source: string; ageMin: number; d: number } | null = null;
     for (const p of ps) {
       const d = Math.abs(p.ts - ts);
       if (d > 900 || (best && d >= best.d)) continue;
-      const q = quoteFor({ ts: p.ts, solUsd: null, solGbp: p.sol_gbp, usdcGbp: p.usdc_gbp, gbpUsd: null, source: p.source ?? "" }, token, ts);
+      const q = quoteFor(priceRowOf(p), token, ts);
       if (q) best = { ...q, d };
     }
     return best ? { gbp: best.gbp, source: `${best.source} (${best.ageMin} min away)` } : null;
   };
+}
+
+/** "p.btc_gbp, p.eth_gbp, p.usdt_gbp," when the prices table has them (a database the ledger run has not yet opened
+ *  since the new coins were added does not), else nothing. */
+function priceExtraCols(db: DatabaseSync): string {
+  const cols = new Set((db.prepare("PRAGMA table_info(prices)").all() as { name: string }[]).map((c) => c.name));
+  return ["btc_gbp", "eth_gbp", "usdt_gbp"].filter((c) => cols.has(c)).map((c) => `${c},`).join(" ");
+}
+/** a stored price row (snake_case columns) as a PriceRow */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+const priceRowOf = (p: any): PriceRow => ({ ts: p.ts, solUsd: null, solGbp: p.sol_gbp ?? null, usdcGbp: p.usdc_gbp ?? null, gbpUsd: null, source: p.source ?? "",
+  btcGbp: p.btc_gbp ?? null, ethGbp: p.eth_gbp ?? null, usdtGbp: p.usdt_gbp ?? null });
+
+/** The fee a wallet or website (not the exchange route) took from a swap, in the coin the wallet received: that coin
+ *  paid to accounts whose owners changed nothing else in the transaction, when everything that left the route in that
+ *  coin is exactly what the wallet received plus those payments. Otherwise null (no fee, or one that cannot be told
+ *  apart from the route, e.g. a route that passes through the coin received). Base units. */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+export function walletSwapFee(raw: any, wallet: string): { mint: string; raw: bigint } | null {
+  if (!raw?.meta || raw.meta.err) return null;
+  type TB = { accountIndex: number; owner?: string; mint: string; uiTokenAmount?: { amount?: string } };
+  const acc = new Map<number, { owner: string; mint: string; delta: bigint }>();
+  for (const [sign, list] of [[-1n, raw.meta.preTokenBalances ?? []], [1n, raw.meta.postTokenBalances ?? []]] as [bigint, TB[]][])
+    for (const b of list) {
+      const a = acc.get(b.accountIndex) ?? { owner: b.owner ?? "", mint: b.mint, delta: 0n };
+      a.delta += sign * BigInt(b.uiTokenAmount?.amount ?? "0");
+      acc.set(b.accountIndex, a);
+    }
+  const moved = [...acc.values()].filter((a) => a.delta !== 0n);
+  const got = new Map<string, bigint>();
+  for (const a of moved) if (a.owner === wallet) got.set(a.mint, (got.get(a.mint) ?? 0n) + a.delta);
+  const received = [...got].filter(([, d]) => d > 0n);
+  if (received.length !== 1) return null;
+  const [mint, toWallet] = received[0]!;
+  const others = moved.filter((a) => a.owner !== wallet && a.mint === mint);
+  const changesBy = new Map<string, number>();
+  for (const a of moved) changesBy.set(a.owner, (changesBy.get(a.owner) ?? 0) + 1);
+  const credits = others.filter((a) => a.delta > 0n);
+  if (!credits.length || credits.some((a) => changesBy.get(a.owner) !== 1)) return null;
+  const fee = credits.reduce((s, a) => s + a.delta, 0n);
+  const out = others.filter((a) => a.delta < 0n).reduce((s, a) => s - a.delta, 0n);
+  return out === toWallet + fee ? { mint, raw: fee } : null;
 }

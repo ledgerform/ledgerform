@@ -4,9 +4,10 @@
 // Same-day acquisitions are treated as one acquisition and same-day disposals as one disposal (s105); the day's result is
 // shared back to each disposal by quantity for cost and by its own proceeds for proceeds.
 
-/** Pooled cryptoassets. POL comes only from manual entries (another chain); it never moves on Solana. */
-export type Token = "SOL" | "USDC" | "POL";
-export const TOKENS: Token[] = ["SOL", "USDC", "POL"];
+/** Pooled cryptoassets. POL comes only from manual entries (another chain); it never moves on Solana. BTC, ETH and USDT
+ *  are the coins Jupiter Perps uses (their exact mints are in pool/coins.ts). */
+export type Token = "SOL" | "USDC" | "POL" | "BTC" | "ETH" | "USDT";
+export const TOKENS: Token[] = ["SOL", "USDC", "POL", "BTC", "ETH", "USDT"];
 export interface Acq { id: string; eventId: string; token: Token; ts: number; date: string; qty: number; cost: number }
 export interface Disp { id: string; eventId: string; token: Token; ts: number; date: string; qty: number; proceeds: number }
 export type Rule = "same-day" | "30-day" | "s104";

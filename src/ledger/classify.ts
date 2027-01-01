@@ -8,7 +8,10 @@ export type TxType =
   | "perps_open" | "perps_close" | "perps_collateral" | "perps_tpsl" | "perps_limit_place" | "perps_request_cancel"
   | "dca_deposit" | "dca_fill" | "dca_withdraw" | "escrow_fund" | "escrow_return"
   | "sponsor_loan" | "sponsor_repay"
-  | "fee_only" | "dust_spam" | "unknown";
+  | "fee_only" | "dust_spam" | "small_receipt" | "unknown";
+
+/** A small unrequested SOL receipt is under this (0.001 SOL) and above the dust limit; 0.001 SOL or more stays unknown. */
+export const SMALL_RECEIPT_MAX_LAMPORTS = 1_000_000;
 
 export interface Context {
   own: Record<string, string>; // address -> wallet label
@@ -176,6 +179,14 @@ export function classify(x: Extracted, ctx: Context): Classification {
     const from = ins[0]?.from ?? x.feePayer;
     return res("dust_spam", `unsolicited receipt of ${solNet} lamports (≤ ${ctx.dustMaxLamports})`, [PROGRAMS.system],
       { counterparty: from, notes: "flagged, kept; likely address poisoning" });
+  }
+
+  // 7b. A small unrequested SOL receipt: above the dust limit and under 0.001 SOL, not signed or paid
+  //     for by the wallet, nothing else moved. Received at market value, labelled, no alert. 0.001 SOL or more: unknown.
+  if (!x.walletSigned && x.feePayer !== w && tokenMoves.length === 0 && solNet > BigInt(ctx.dustMaxLamports) && solNet < BigInt(SMALL_RECEIPT_MAX_LAMPORTS)) {
+    const from = ins[0]?.from ?? x.feePayer;
+    return res("small_receipt", `unrequested receipt of ${Number(solNet) / 1e9} SOL (under ${SMALL_RECEIPT_MAX_LAMPORTS / 1e9} SOL) from ${short(from)}`, [PROGRAMS.system],
+      { counterparty: from, notes: "small unrequested receipt: received at market value, no alert" });
   }
 
   // 8. Fee only: wallet signed and the only change is the fee it paid.

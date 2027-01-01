@@ -17,6 +17,10 @@ export const ACCOUNTS: Record<Exclude<Acct, "FUNDING">, { name: string; code: st
   SOL_HOLD: { name: "SOL holdings (test)", code: "SOLHT", type: "CURRENT" },
   USDC_HOLD: { name: "USDC holdings (test)", code: "USDCHT", type: "CURRENT" },
   POL_HOLD: { name: "POL holdings (test)", code: "POLHT", type: "CURRENT" },
+  // BTC, ETH and USDT: each holding account is created only when a journal to be written uses it
+  BTC_HOLD: { name: "BTC holdings (test)", code: "BTCHT", type: "CURRENT" },
+  ETH_HOLD: { name: "ETH holdings (test)", code: "ETHHT", type: "CURRENT" },
+  USDT_HOLD: { name: "USDT holdings (test)", code: "USDTHT", type: "CURRENT" },
   GAINLOSS: { name: "Crypto disposals gain/loss (test)", code: "SOLGT", type: "OTHERINCOME" },
 };
 const TRACKING = { name: "SOL wallet", options: ["DCA", "SPOT", "PERPS", "USDC", "CUSTODIAL", "STOCKS"] };
@@ -143,8 +147,9 @@ async function main(): Promise<number> {
     console.log(`Correction: ${adjJ.ref} ${adjJ.lines.map((l) => `${code[l.acct]}/${l.option} ${gbp(l.pence)}`).join(", ")}`);
   }
 
-  for (const k of ["SOL_HOLD", "USDC_HOLD", "POL_HOLD", "GAINLOSS"] as const) {
-    if (code[k]) continue;
+  const used = new Set(todo.flatMap((j) => j.lines.map((l) => l.acct)));
+  for (const k of ["SOL_HOLD", "USDC_HOLD", "POL_HOLD", "GAINLOSS", "BTC_HOLD", "ETH_HOLD", "USDT_HOLD"] as const) {
+    if (code[k] || (["BTC_HOLD", "ETH_HOLD", "USDT_HOLD"].includes(k) && !used.has(k))) continue;
     const a = ACCOUNTS[k];
     let c = a.code;
     for (let n = 2; accounts.some((x) => x.Code === c); n++) c = `${a.code}${n}`;

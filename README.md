@@ -24,7 +24,7 @@ rules for individuals, and exports the result to Xero as **draft** manual journa
 Solana (public RPC, read-only)
   -> ingest: transactions for your configured wallets          src/ledger/solana.ts, extract.ts
   -> classify: transfers, exchange deposits, swaps, DCA,        src/ledger/classify.ts
-     Jupiter Perps (open / close / TP-SL / limit / cancel), dust, fees
+     Jupiter Perps (open / close / TP-SL / limit / cancel), dust, small unrequested receipts, fees
   -> value in GBP: Coinbase 1-minute candles                    src/ledger/prices.ts
   -> reconcile: ledger balances == on-chain balances, exactly    src/ledger.ts, ledger/reconcile.ts
   -> CGT events: acquisitions and disposals per token            src/pool/events.ts
@@ -87,6 +87,8 @@ Xero:
 | Asset swapped on another chain (manual `swap_out` + `swap_in` sharing a `reference`) | one journal: Dr token in at value, Cr token out at pooled cost, gain/loss balances |
 | DCA order fill (inside the order's escrow) | like a swap: Dr output token at value, Cr input token at pooled cost, gain/loss balances |
 | Sponsored swap (a sponsor lends the wallet SOL, the wallet swaps, then repays the sponsor) | one journal on the swap: the loan and its repayment are not disposals; the sponsor's fee is a small SOL disposal and a cost of the swap; rent returned in the repayment is added to the swap's proceeds (adviser to confirm) |
+| Small unrequested SOL receipt (above the dust limit, under 0.001 SOL; the wallet neither signed nor paid) | Dr SOL holdings at market value, Cr suspense (personal funds); not a disposal |
+| Manual sale for pounds (kind `sale_gbp`, e.g. coins sold for pounds on a payment app) | Dr suspense (personal funds) with the pounds received, Cr token at pooled cost, gain/loss balances |
 | Transfers between own wallets, exchange deposits, collateral posted, TP/SL rents, limit place/cancel, DCA escrow funding/withdrawal | no journal (not disposals) |
 
 Same-day rule: all of a day's disposals of a token are matched together, as HMRC requires; the day's result is then
@@ -96,7 +98,12 @@ what it received and agrees with its own journal.
 Holdings are carried at pooled cost per token, so the holdings accounts equal the Section 104 pool cost
 (within line rounding).
 
-**Perps collateral** in any pooled token (SOL, USDC) is not disposed of when posted. It is tracked per position and
+**Coins pooled:** SOL (and wSOL), USDC, and BTC, ETH and USDT (the coins Jupiter Perps uses), each by its exact Solana
+mint (src/pool/coins.ts); any other version of a coin (a different mint) is not pooled. BTC, ETH and USDT are priced
+from Coinbase one-minute GBP candles only, and a trade whose own rate is more than 1% from that price is held. Their
+Xero holding accounts are created only when a journal to be written uses one.
+
+**Perps collateral** in any pooled token (SOL, USDC, BTC, ETH, USDT) is not disposed of when posted. It is tracked per position and
 per trade from Jupiter Perps' own events (read with Ledgerform's description of their layout, src/ledger/perps-events.ts).
 At a close, the collateral it releases is treated as disposed of for the market value of everything received back,
 less the network fee, and the tokens received are acquired at market value. A partial close releases the share of
@@ -142,7 +149,10 @@ requests and DCA escrow), within dust tolerance; a mismatch is an error.
   The crypto collateral rule is not applied to them; only the USDC moving in and out is pooled.
 - `config/counterparties.json`: exchange withdrawal addresses (label them from the exchange's own records) and
   Jupiter Recurring co-signers.
-- Manual entries (off-chain purchases, exchange fees, rewards): `npm run ledger -- --add-manual entries.json`.
+- Manual entries (off-chain purchases, exchange fees, rewards, sales for pounds as kind `sale_gbp`):
+  `npm run ledger -- --add-manual entries.json`.
+- Small unrequested receipts are booked with no alert; more than 5 in a UK day, or over 0.001 SOL in a day in all, is
+  a warning. Stored unknown transactions are classified again on every run, so a newer rule applies to them.
 - `config/accepted.json` (optional; copy `config/accepted.example.json`): unknown transactions you have checked, by
   full signature, with a reason. One that moved nothing (no coin, no fee paid by the wallet, not an escrow transaction)
   is then listed as accepted instead of as a warning; an entry for one that moved something is ignored and flagged.
@@ -153,7 +163,9 @@ requests and DCA escrow), within dust tolerance; a mismatch is an error.
 `npm test` builds and runs the whole suite on synthetic data (made-up addresses, signatures and amounts). No
 network access or Xero connection is needed. Covered:
 
-- ingestion and classification of each transaction type;
+- ingestion and classification of each transaction type, incl. small unrequested receipts and unknowns classified
+  again;
+- BTC, ETH and USDT by exact mint and decimals, and the 1% rate check; a sale for pounds to personal funds;
 - each matching rule: same-day priority, 30-day incl. the day-31 boundary, Section 104 average;
 - the perps collateral and escrow rules, per position (partial closes, keeper fills, orders, own-account rent, held
   transactions);
@@ -170,7 +182,7 @@ network access or Xero connection is needed. Covered:
 - Opening balance: when several SOL movements share a wallet's first recorded slot, the balance before them is worked
   out from how they chain (each starts where another ended). If they do not form one chain, the reconciliation for
   that wallet fails and the summary says so.
-- Solana only; SOL, wSOL and USDC pooled from chain data. Assets held on other chains (e.g. POL) can be pooled from
+- Solana only; SOL, wSOL, USDC, BTC, ETH and USDT pooled from chain data. Assets held on other chains (e.g. POL) can be pooled from
   manual entries (`acquisition`, `disposal` with proceeds, linked `swap_out`/`swap_in`); their chains are not read. Jupiter Perps and Jupiter Recurring patterns are recognised,
   as are wallet-signed swaps routed through the Jupiter or DFlow aggregators;
   other protocols show up as `unknown` for review (held if they moved a pooled coin).

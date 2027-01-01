@@ -55,6 +55,8 @@ export class Ledger {
     try { this.db.exec("ALTER TABLE wallets ADD COLUMN parent TEXT"); } catch { /* column exists */ }
     // sponsored swaps: the loan / swap / repayment rows carry their link (JSON, see ledger/sponsor.ts)
     try { this.db.exec("ALTER TABLE classifications ADD COLUMN link TEXT"); } catch { /* column exists */ }
+    // BTC, ETH and USDT GBP prices (Coinbase one-minute candles)
+    for (const c of ["btc_gbp", "eth_gbp", "usdt_gbp"]) try { this.db.exec(`ALTER TABLE prices ADD COLUMN ${c} REAL`); } catch { /* column exists */ }
   }
 
   upsertWallet(address: string, label: string, owner: string, parent: string | null = null) {
@@ -130,14 +132,17 @@ export class Ledger {
 
   priceAt(ts: number): PriceRow | null {
     const r = this.db.prepare("SELECT * FROM prices WHERE ts = ?").get(ts - (ts % 60)) as
-      { ts: number; sol_usd: number | null; sol_gbp: number | null; usdc_gbp: number | null; gbp_usd: number | null; source: string } | undefined;
-    return r ? { ts: r.ts, solUsd: r.sol_usd, solGbp: r.sol_gbp, usdcGbp: r.usdc_gbp, gbpUsd: r.gbp_usd, source: r.source } : null;
+      { ts: number; sol_usd: number | null; sol_gbp: number | null; usdc_gbp: number | null; gbp_usd: number | null; source: string;
+        btc_gbp?: number | null; eth_gbp?: number | null; usdt_gbp?: number | null } | undefined;
+    return r ? { ts: r.ts, solUsd: r.sol_usd, solGbp: r.sol_gbp, usdcGbp: r.usdc_gbp, gbpUsd: r.gbp_usd, source: r.source,
+      btcGbp: r.btc_gbp ?? null, ethGbp: r.eth_gbp ?? null, usdtGbp: r.usdt_gbp ?? null } : null;
   }
 
   savePrice(p: PriceRow) {
-    this.db.prepare(`INSERT INTO prices (ts, sol_usd, sol_gbp, usdc_gbp, gbp_usd, source) VALUES (?, ?, ?, ?, ?, ?)
+    this.db.prepare(`INSERT INTO prices (ts, sol_usd, sol_gbp, usdc_gbp, gbp_usd, source, btc_gbp, eth_gbp, usdt_gbp) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(ts) DO UPDATE SET sol_usd = excluded.sol_usd, sol_gbp = excluded.sol_gbp, usdc_gbp = excluded.usdc_gbp,
-      gbp_usd = excluded.gbp_usd, source = excluded.source`).run(p.ts, p.solUsd, p.solGbp, p.usdcGbp, p.gbpUsd, p.source);
+      gbp_usd = excluded.gbp_usd, source = excluded.source, btc_gbp = excluded.btc_gbp, eth_gbp = excluded.eth_gbp, usdt_gbp = excluded.usdt_gbp`)
+      .run(p.ts, p.solUsd, p.solGbp, p.usdcGbp, p.gbpUsd, p.source, p.btcGbp ?? null, p.ethGbp ?? null, p.usdtGbp ?? null);
   }
 
   /** Movements without a GBP value yet, for valuation. */
@@ -204,7 +209,8 @@ export class Ledger {
 }
 
 export interface ManualEntry {
-  id: string; owner: string; kind: "acquisition" | "disposal" | "other"; ts: number; asset: string; amount: string;
+  /** "sale_gbp": a disposal for pounds (its proceeds go to personal funds in the journal); otherwise as "disposal" */
+  id: string; owner: string; kind: "acquisition" | "disposal" | "sale_gbp" | "other"; ts: number; asset: string; amount: string;
   consideration_gbp?: string; fee_gbp?: string; cost_gbp?: string; location: string; reference?: string; notes?: string;
   linked_deposits?: string[]; // signatures of on-chain deposits that came from this lot
 }

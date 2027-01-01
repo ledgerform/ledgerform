@@ -1,6 +1,22 @@
 // Reconciliation rows (on-chain vs ledger) and the one-line result the nightly run posts. Pure apart from reading the db.
+import type { DatabaseSync } from "node:sqlite";
 import { NATIVE_SOL } from "./config.js";
 import type { Ledger } from "./db.js";
+
+/** The latest ledger run's balance check against the chain, for the Xero commit gate: passed only when the latest run
+ *  finished and its summary says "Reconciliation PASS (n/n)". A FAIL, a run that did not finish, or no run at all refuses
+ *  a --commit. Read-only. */
+export interface ChainCheck { pass: boolean; reason: string }
+export function chainCheck(db: DatabaseSync): ChainCheck {
+  const r = db.prepare("SELECT started_at, finished_at, summary FROM runs ORDER BY id DESC LIMIT 1").get() as
+    { started_at: string; finished_at: string | null; summary: string | null } | undefined;
+  if (!r) return { pass: false, reason: "no ledger run with a balance check against the chain" };
+  if (!r.finished_at) return { pass: false, reason: `the latest ledger run did not finish (started ${r.started_at}): no balance check against the chain` };
+  const m = /Reconciliation (PASS|FAIL) \((\d+)\/(\d+)\)\.?[^\n]*/.exec(r.summary ?? "");
+  if (!m) return { pass: false, reason: `the latest ledger run (started ${r.started_at}) has no balance check against the chain` };
+  if (m[1] === "PASS" && m[2] === m[3]) return { pass: true, reason: m[0] };
+  return { pass: false, reason: `balance check against the chain failed in the latest ledger run (started ${r.started_at}): ${m[0]}` };
+}
 
 export interface RecRow { wallet: string; mint: string; chain: bigint; ledger: bigint | null; pass: boolean; error?: string }
 

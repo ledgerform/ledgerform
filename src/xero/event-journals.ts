@@ -10,11 +10,15 @@ import { type MatchRow, type Token, TOKENS } from "../pool/cgt.js";
 import type { Event } from "../pool/events.js";
 import { heldEvents } from "../pool/held.js";
 
-export type Acct = "SOL_HOLD" | "USDC_HOLD" | "POL_HOLD" | "GAINLOSS" | "FUNDING";
+export type Acct = "SOL_HOLD" | "USDC_HOLD" | "POL_HOLD" | "BTC_HOLD" | "ETH_HOLD" | "USDT_HOLD" | "GAINLOSS" | "FUNDING";
 export interface EvLine { pence: number; acct: Acct; description: string; option: string }
 export interface EvJournal { ref: string; date: string; eventId: string; kind: string; wallet: string; narration: string; lines: EvLine[]; gainPence: number }
 
-const HOLD: Record<Token, Acct> = { SOL: "SOL_HOLD", USDC: "USDC_HOLD", POL: "POL_HOLD" };
+/** The holding accounts of BTC, ETH and USDT (created in Xero when a journal first uses one). */
+export type NewHold = "BTC_HOLD" | "ETH_HOLD" | "USDT_HOLD";
+/** Account codes found in Xero: every account but the new coins' holding accounts, which may not exist yet. */
+export type Codes = Record<Exclude<Acct, NewHold>, string> & Partial<Record<NewHold, string>>;
+export const HOLD: Record<Token, Acct> ={ SOL: "SOL_HOLD", USDC: "USDC_HOLD", POL: "POL_HOLD", BTC: "BTC_HOLD", ETH: "ETH_HOLD", USDT: "USDT_HOLD" };
 const p = (gbp: number) => Math.round(gbp * 100);
 
 export function refForEvent(e: Event): string {
@@ -47,7 +51,7 @@ export interface XeroPlan {
  *  - --adjust is REFUSED while anything is held, incomplete or IN XERO, NOW HELD, and whenever the correction would
  *    reverse (or go beyond undoing) part of an existing ADJ; refused = nothing at all is written. */
 export function planXero(i: { journals: EvJournal[]; existingRefs: Set<string>; changed: { ref: string; rows: DiffRow[] }[]; adj: AdjInXero[];
-  held: { ref: string; eventId: string; why: string; status: string }[]; codes: Record<Acct, string>; adjust: boolean; today: string; reason: string;
+  held: { ref: string; eventId: string; why: string; status: string }[]; codes: Codes; adjust: boolean; today: string; reason: string;
   waiting?: { ref: string; eventId: string; why: string }[] }): XeroPlan {
   const buildRefs = new Set(i.journals.map((j) => j.ref));
   const covers = (a: AdjInXero) => [...a.narration.matchAll(/\[SOLX-(?!ADJ-)[^\]]+\]/g)].map((m) => m[0]);
@@ -112,10 +116,20 @@ export function buildEventJournals(events: Event[], rows: MatchRow[]): EvJournal
       if (p(dis)) lines.push({ pence: -p(dis), acct: HOLD[t], description: desc(t, "Disposed"), option: opt });
     }
     if (!lines.length) continue;
+    // an entry marked as a sale for pounds (manual kind "sale_gbp", e.g. coins sold for pounds on a payment app): the pounds received go to
+    // personal funds, so only the gain or loss goes to the gain/loss account, as the CGT rows say. A plain manual
+    // disposal is booked as before.
+    if (e.kind === "manual_sale_gbp") {
+      const pr = p(e.disps.reduce((s, d) => s + d.proceeds, 0));
+      if (pr) lines.push({ pence: pr, acct: "FUNDING", description: "Received into personal funds (sale for pounds)", option: opt });
+    }
     const bal = -lines.reduce((s, l) => s + l.pence, 0);
-    const funded = e.kind === "manual_acquisition";
+    // a small unrequested receipt is not a disposal: its other side goes with personal funds, not the gain/loss account,
+    // so the gain/loss account keeps matching the CGT rows (accountant to confirm)
+    const funded = e.kind === "manual_acquisition" || e.kind === "small_receipt";
     if (bal) lines.push({ pence: bal, acct: funded ? "FUNDING" : "GAINLOSS", option: opt,
-      description: funded ? "Paid from personal funds (fiat purchase)" : bal < 0 ? "Realised gain (CGT matched)" : "Realised loss (CGT matched)" });
+      description: e.kind === "small_receipt" ? "Unrequested receipt at market value (not a purchase)" : funded ? "Paid from personal funds (fiat purchase)"
+        : bal < 0 ? "Realised gain (CGT matched)" : "Realised loss (CGT matched)" });
     if (lines.length < 2) continue;
     if (lines.reduce((s, l) => s + l.pence, 0) !== 0) throw new Error(`internal: ${e.id} does not balance`);
     const ref = refForEvent(e);
@@ -134,7 +148,7 @@ export interface DiffRow { acct: Acct; option: string; have: number; want: numbe
 const key = (acct: string, option: string) => `${acct}|${option}`;
 
 /** Per account + tracking option: what Demo holds (have) vs the current build (want), only where they differ. */
-export function diffJournal(j: EvJournal, demo: DemoLine[], codes: Record<Acct, string>): DiffRow[] {
+export function diffJournal(j: EvJournal, demo: DemoLine[], codes: Codes): DiffRow[] {
   const have = new Map<string, number>(), want = new Map<string, number>();
   const acctOf = new Map(Object.entries(codes).map(([a, c]) => [c, a as Acct]));
   for (const d of demo) { const a = acctOf.get(d.code); if (a) have.set(key(a, d.option), (have.get(key(a, d.option)) ?? 0) + d.pence); }
@@ -149,7 +163,7 @@ export function diffJournal(j: EvJournal, demo: DemoLine[], codes: Record<Acct, 
 }
 
 /** Net correction still needed per account + option, after any correcting journals already in Demo. */
-export function remainingCorrection(diffs: DiffRow[], adjLines: DemoLine[], codes: Record<Acct, string>): Map<string, number> {
+export function remainingCorrection(diffs: DiffRow[], adjLines: DemoLine[], codes: Codes): Map<string, number> {
   const net = new Map<string, number>();
   for (const d of diffs) net.set(key(d.acct, d.option), (net.get(key(d.acct, d.option)) ?? 0) + (d.want - d.have));
   const acctOf = new Map(Object.entries(codes).map(([a, c]) => [c, a as Acct]));
@@ -183,7 +197,7 @@ export interface XeroJournal { ref: string; status: string; narration: string; l
  *  journal whose lines were not read (or no account codes) keeps the open waiting. An open whose own journal is
  *  already in Xero is not listed (nothing new would be written). Pure. */
 export function waitingForCorrection(i: { events: Event[]; sales: { eventId: string; position: string; trade: number }[];
-  closes: { eventId: string; position: string; trade: number }[]; journals: EvJournal[]; xero: XeroJournal[]; codes: Record<Acct, string> | null }): { ref: string; eventId: string; why: string }[] {
+  closes: { eventId: string; position: string; trade: number }[]; journals: EvJournal[]; xero: XeroJournal[]; codes: Codes | null }): { ref: string; eventId: string; why: string }[] {
   const live = i.xero.filter((x) => x.status !== "DELETED" && x.status !== "VOIDED");
   const inXero = new Map(live.map((x) => [x.ref, x]));
   const adjs = live.filter((x) => x.ref.startsWith("[SOLX-ADJ-"));

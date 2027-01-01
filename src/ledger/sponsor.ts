@@ -1,7 +1,8 @@
 // Sponsored swaps, linked across transactions for ONE wallet. Pure.
 // A sponsor lends the wallet SOL (so it can pay for a swap), the wallet swaps, and then repays the sponsor in a
 // transaction both of them sign. Each of the three is classified on its own first (loan and repayment come out as
-// "unknown"). They are linked only if ALL of these hold, and only if exactly one match exists:
+// "unknown"; a loan under 0.001 SOL as "small_receipt"). They are linked only if ALL of these hold, and only if exactly
+// one match exists:
 //  - loan: a single SOL receipt from the sponsor, nothing else moved, and the wallet did not sign;
 //  - swap: a transaction already classified "swap" for this wallet;
 //  - repayment: co-signed by the same sponsor and the wallet; SOL only, no tokens move; exactly the loan amount goes
@@ -24,7 +25,8 @@ const sol = (l: bigint) => (Number(l) / 1e9).toFixed(9);
 
 function asLoan(r: Row): { sponsor: string; amount: bigint } | null {
   const { x, c } = r, w = x.wallet;
-  if (c.type !== "unknown" || x.status !== "ok" || x.walletSigned) return null;
+  // a loan under 0.001 SOL is classified on its own as a small unrequested receipt: it can still be a sponsor's loan
+  if ((c.type !== "unknown" && c.type !== "small_receipt") || x.status !== "ok" || x.walletSigned) return null;
   if (x.movements.length !== 1 || x.movements[0]!.mint !== NATIVE_SOL || x.movements[0]!.delta <= 0n) return null;
   const ins = x.transfers.filter((t) => t.to === w && t.from !== w), outs = x.transfers.filter((t) => t.from === w && t.to !== w);
   if (ins.length !== 1 || outs.length || ins[0]!.kind !== "sol" || ins[0]!.amount !== x.movements[0]!.delta) return null;

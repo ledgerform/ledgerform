@@ -18,7 +18,7 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 export const DB_FILE = path.join(ROOT, "data", "ledger.db");
 
 /** Dust tolerance for the pooled-vs-holdings check, in base units. */
-export const DUST: Record<Token, number> = { SOL: 10_000, USDC: 10, POL: 10 };
+export const DUST: Record<Token, number> = { SOL: 10_000, USDC: 10, POL: 10, BTC: 10, ETH: 10, USDT: 10 };
 
 /** Pooled quantity must equal everything owned (wallets + custodial + escrow/collateral) per token. */
 export function poolVsHoldings(pools: { token: Token; qty: number }[], holdings: Map<Token, number>) {

@@ -31,6 +31,7 @@
 //    POL is never given a market price (not the USDC price): its GBP value is recorded on the entry, else incomplete.
 //  - network fee paid by the wallet that cannot be valued: the event is incomplete, whatever its type.
 import { type Acq, type Disp, type Token, TOKENS } from "./cgt.js";
+import { isNewCoin, RATE_TOLERANCE } from "./coins.js";
 import type { SponsorLink } from "../ledger/classify.js";
 import type { PerpsEvent } from "../ledger/perps-events.js";
 import { big, closeShare, coinOfCustody, collateralCoinOf, DECREASES, decreaseSizes, INCREASES, marketOf, NEUTRAL, PERPS_FLAG, PERPS_TYPES, type PerpsClose, type PerpsOpen, pct,
@@ -45,6 +46,8 @@ export interface TxRow {
   ownClosed?: [string, number][];
   /** Set on the rows of a linked sponsored swap (loan, swap, repayment). */
   link?: SponsorLink;
+  /** A swap: the fee a wallet or website took, in the coin received (base units), read from the transaction (read.ts). */
+  walletFee?: { symbol: string; raw: bigint };
   /** Jupiter Perps events of this transaction (ledger/perps-events.ts), or what could not be read. */
   perps?: { events: PerpsEvent[]; errors: string[];
     /** accounts this transaction created / closed (lamports), so a rent refund goes back to whoever paid that account */
@@ -65,11 +68,16 @@ export interface Event {
    *  network fee included); `tracked` = collateral and order money tracked on positions and orders. Used to explain a
    *  pool vs holdings mismatch by incomplete events (which book nothing). */
   change?: { moved: Partial<Record<Token, number>>; tracked: Partial<Record<Token, number>> };
+  /** REPORT ONLY: a swap's wallet or website fee, in the coin received (base units) and in pounds at that coin's price. It
+   *  is already outside what the wallet received, so the proceeds (the value received) are net of it. */
+  walletFee?: { token: Token; raw: number; gbp: number | null };
 }
 export type PriceAt = (token: Token, ts: number) => { gbp: number; source: string } | null;
 
-export const DECIMALS: Record<Token, number> = { SOL: 9, USDC: 6, POL: 8 };   // POL: 8 internal decimals (manual entries only)
-const tokenOf = (s: string): Token | null => (s === "SOL" || s === "wSOL" ? "SOL" : s === "USDC" ? "USDC" : s === "POL" ? "POL" : null);
+// POL: 8 internal decimals (manual entries only). BTC, ETH, USDT: their decimals on chain (pool/coins.ts)
+export const DECIMALS: Record<Token, number> = { SOL: 9, USDC: 6, POL: 8, BTC: 8, ETH: 8, USDT: 6 };
+/** A movement's coin: read.ts names BTC, ETH and USDT by their exact mints; any other symbol is not pooled. */
+const tokenOf = (s: string): Token | null => (s === "SOL" || s === "wSOL" ? "SOL" : (["USDC", "POL", "BTC", "ETH", "USDT"] as string[]).includes(s) ? s as Token : null);
 export const ukDate = (ts: number) => new Date(ts * 1000).toLocaleDateString("en-CA", { timeZone: "Europe/London" });
 const units = (t: Token, raw: number) => raw / 10 ** DECIMALS[t];
 
@@ -93,7 +101,10 @@ export interface BuildResult {
   accepted: string[];
 }
 export interface StockPerp { eventId: string; date: string; wallet: string; signature: string; postedGbp: number; receivedGbp: number; pnlGbp: number; note: string }
-export const STOCK_PERP_FLAG = "non-crypto derivative: separate treatment, adviser to confirm";
+/** Small unrequested receipts alert when more than this many arrive in a UK day, or they total over this in a day. */
+export const SMALL_RECEIPTS_PER_DAY = 5;
+export const SMALL_RECEIPTS_SOL_PER_DAY = 1_000_000;   // 0.001 SOL in lamports
+export const STOCK_PERP_FLAG ="non-crypto derivative: separate treatment, adviser to confirm";
 
 export function buildEvents(txs: TxRow[], manual: ManualRow[], priceAt: PriceAt, opts: { stockPerps?: Set<string>; accepted?: Map<string, string> } = {}): BuildResult {
   const accepted: string[] = [];
@@ -228,11 +239,13 @@ export function buildEvents(txs: TxRow[], manual: ManualRow[], priceAt: PriceAt,
         if (m.costGbp === null) { warnings.push(`manual ${m.id}: acquisition without cost`); continue; }
         ev.acqs.push({ id: `${ev.id}:a`, eventId: ev.id, token: t, ts: m.ts, date: ev.date, qty: raw, cost: m.costGbp });
         bump(custodial, t, raw);
-      } else if (raw < 0 && m.kind === "disposal") {
-        // a disposal recorded with its GBP proceeds (e.g. a cross-chain swap out of POL, or a fee paid in POL)
-        if (m.considerationGbp == null) { holdManual("disposal without proceeds (consideration_gbp)"); continue; }
+      } else if (raw < 0 && (m.kind === "disposal" || m.kind === "sale_gbp")) {
+        // a disposal recorded with its GBP proceeds (e.g. a cross-chain swap out of POL, or a fee paid in POL). "sale_gbp"
+        // marks a sale for pounds (e.g. coins sold for pounds on a payment app): the same tax treatment; its journal sends the pounds received
+        // to personal funds (xero/event-journals.ts)
+        if (m.considerationGbp == null) { holdManual(`${m.kind === "sale_gbp" ? "sale for pounds" : "disposal"} without proceeds (consideration_gbp)`); continue; }
         ev.disps.push({ id: `${ev.id}:d`, eventId: ev.id, token: t, ts: m.ts, date: ev.date, qty: -raw, proceeds: m.considerationGbp });
-        ev.kind = "manual_disposal";
+        ev.kind = m.kind === "sale_gbp" ? "manual_sale_gbp" : "manual_disposal";
         ev.priceSource = "recorded proceeds";
         bump(custodial, t, raw);
       } else if (raw < 0) {
@@ -297,8 +310,28 @@ export function buildEvents(txs: TxRow[], manual: ManualRow[], priceAt: PriceAt,
       ev.note = `incomplete: needs review - ${reason}; no gain or loss booked`;
       fail(`${tx.signature.slice(0, 8)} ${tx.label}: ${tx.type} incomplete: needs review - ${reason}; no gain or loss booked`, ev.id);
     };
-    /** A pooled coin (SOL, USDC, POL) moved, apart from the network fee. */
+    /** A pooled coin moved, apart from the network fee. */
     const pooledMoved = () => [...delta].some(([, r]) => r !== 0);
+    // BTC, ETH, USDT: each Coinbase price is compared with the rate the trade itself used; more than 1% apart is a
+    // problem (an ERROR that holds). A missing price is not a problem here (it is held as a missing price elsewhere).
+    const gbp2 = (x: number) => x.toFixed(2);
+    const apart = (coin: Token, coinbase: number, own: number, what: string): string | null =>
+      Math.abs(own / coinbase - 1) > RATE_TOLERANCE
+        ? `${coin} price £${gbp2(coinbase)} from Coinbase is ${pct(Math.abs(own / coinbase - 1))} from the rate in ${what} (£${gbp2(own)} a ${coin}): more than 1% apart` : null;
+    /** qa of coin a traded for qb of coin b (base units): the new coin's Coinbase price against the other coin's */
+    const crossRate = (a: Token, qa: number, b: Token, qb: number, what: string): string | null => {
+      if ((!isNewCoin(a) && !isNewCoin(b)) || a === b || qa <= 0 || qb <= 0) return null;
+      const pa = priceAt(a, tx.blockTime), pb = priceAt(b, tx.blockTime);
+      if (!pa || !pb) return null;
+      return isNewCoin(a) ? apart(a, pa.gbp, (units(b, qb) * pb.gbp) / units(a, qa), what) : apart(b, pb.gbp, (units(a, qa) * pa.gbp) / units(b, qb), what);
+    };
+    /** q of a new coin worth usdAmount dollars to Jupiter (its payout or collateral rate), in pounds at the stored USDC price */
+    const usdRate = (coin: Token, q: number, usdAmount: number, what: string): string | null => {
+      if (!isNewCoin(coin) || q <= 0 || usdAmount <= 0) return null;
+      const pc = priceAt(coin, tx.blockTime), pu = priceAt("USDC", tx.blockTime);
+      if (!pc || !pu) return null;
+      return apart(coin, pc.gbp, (usdAmount / units(coin, q)) * pu.gbp, what);
+    };
     // a coin we do not pool blocks the valuation only when a pooled coin moved too; on its own it is listed (below)
     const priceProblem = (missing: string[]) =>
       unpooled.length && pooledMoved() ? `${unpooled.join(", ")} moved but is not pooled`
@@ -607,8 +640,15 @@ export function buildEvents(txs: TxRow[], manual: ManualRow[], priceAt: PriceAt,
             sNote = `; sponsored: loan ${units("SOL", Number(tx.link.loanLamports))} SOL repaid, fee ${units("SOL", fq)} SOL, rent back ${units("SOL", rq)} SOL`;
           }
         }
-        const problem = priceProblem(missing) ?? (given.length && !rec.length ? "nothing received that can be valued" : null) ?? sProblem;
+        // the fee a wallet or website took, in the coin received (it never reached the wallet; report only)
+        const wf = tx.walletFee ? tokenOf(tx.walletFee.symbol) : null, wfRaw = tx.walletFee ? Number(tx.walletFee.raw) : 0;
+        // a new coin in the swap: its Coinbase price against the swap's own rate, the fee added back to what was received
+        // (the main coin on each side; SOL rent or a network fee beside it is not part of the rate)
+        const mainGiven = [...given].sort((x, y) => y.mv - x.mv)[0], mainRec = [...rec].sort((x, y) => y.gbp - x.gbp)[0];
+        const rateProblem = mainGiven && mainRec ? crossRate(mainGiven.t, mainGiven.raw, mainRec.t, mainRec.raw + (wf === mainRec.t ? wfRaw : 0), "the swap") : null;
+        const problem = priceProblem(missing) ?? (given.length && !rec.length ? "nothing received that can be valued" : null) ?? sProblem ?? rateProblem;
         if (problem) { markIncomplete(problem, tx.link?.role === "swap" ? ["SOL"] : []); break; }
+        if (wf && wfRaw > 0) { const p = priceAt(wf, tx.blockTime); ev.walletFee = { token: wf, raw: wfRaw, gbp: p ? units(wf, wfRaw) * p.gbp : null }; }
         const totalRec = rec.reduce((s, r) => s + r.gbp, 0), totalMv = given.reduce((s, g) => s + g.mv, 0) || 1;
         ev.disps.push(...sDisps); ev.acqs.push(...sAcqs);
         given.forEach((g, i) => ev.disps.push({ id: `${ev.id}:d${i}`, eventId: ev.id, token: g.t, ts: tx.blockTime, date: ev.date, qty: g.raw,
@@ -641,7 +681,7 @@ export function buildEvents(txs: TxRow[], manual: ManualRow[], priceAt: PriceAt,
         // received after the swap fee; that coin joins the pool at the same value and is what the position holds. One
         // increase with one PoolSwapEvent is supported; anything else is an ERROR that holds.
         const swaps = pe.filter((x) => /Swap/.test(x.name)), incs = pe.filter((x) => INCREASES.has(x.name));
-        let sale: { paid: Token; coll: Token; amountIn: number; after: number; fromOrder: boolean; byWallet: boolean } | null = null;
+        let sale: { paid: Token; coll: Token; amountIn: number; out: number; after: number; fromOrder: boolean; byWallet: boolean } | null = null;
         for (const e of pe.filter((x) => INCREASES.has(x.name))) {
           if (problem) break;
           const after = big(e.f.sizeUsdAfter), dl = big(e.f.sizeUsd), before = after - dl;
@@ -670,7 +710,12 @@ export function buildEvents(txs: TxRow[], manual: ManualRow[], priceAt: PriceAt,
             const after = Number(big(s.tokensOutNet));
             if (big(e.f.collTokens) !== BigInt(after)) { problem = `the swap gave ${units(tColl, after)} ${tColl} but the position took ${units(tColl, Number(big(e.f.collTokens)))} ${tColl}`; break; }
             // a keeper's fill (IncreasePositionEvent): accounts created were paid by the keeper, not the wallet
-            sale = { paid: tPaid, coll: tColl, amountIn: Number(big(s.tokensIn)), after, fromOrder: false, byWallet: e.name === "InstantIncreasePositionEvent" };
+            sale = { paid: tPaid, coll: tColl, amountIn: Number(big(s.tokensIn)), out: Number(big(s.tokensOut)), after, fromOrder: false, byWallet: e.name === "InstantIncreasePositionEvent" };
+          } else {
+            // collateral posted straight in a new coin: its price against Jupiter's own value of that collateral
+            const t = tokenOfCoin(collateralCoinOf(e, String(e.f.marketMint))), q = Number(big(e.f.collTokens));
+            const rp = t ? usdRate(t, q, usd(e.f.collUsd), "the trade's collateral (Jupiter's value of it)") : null;
+            if (rp) { problem = rp; break; }
           }
           // a keeper fill of a request (limit or market order): the escrowed collateral moves into the position
           const rk = e.f.request ? String(e.f.request) : null;
@@ -722,6 +767,8 @@ export function buildEvents(txs: TxRow[], manual: ManualRow[], priceAt: PriceAt,
           // the stored price: never a value read off a rent or fee line rounded to the penny (unitPrice would)
           const p = sp ? null : priceAt(sale.coll, tx.blockTime);
           if (!sp && !p) sp = `no GBP price within 10 minutes for ${sale.coll} (the coin received in the swap at the open)`;
+          // the swap's own rate (before its fee) against the Coinbase prices, when a new coin is in it
+          if (!sp) sp = crossRate(sale.paid, sale.amountIn, sale.coll, sale.out, "the swap at the open");
           if (sp) { markIncomplete(`sale at open: ${sp}`, [sale.paid, sale.coll, ...tr!.posted.keys()]); tr!.incomplete ??= sp; break; }
           const value = units(sale.coll, sale.after) * p!.gbp;
           ev.disps.push({ id: `${ev.id}:sale`, eventId: ev.id, token: sale.paid, ts: tx.blockTime, date: ev.date, qty: sale.amountIn, proceeds: value });
@@ -786,6 +833,20 @@ export function buildEvents(txs: TxRow[], manual: ManualRow[], priceAt: PriceAt,
         }
         const { e, key, tr, s } = d;
         usedPerps.add(e);
+        // a new coin paid out (or swapped from the collateral for the payout): its price against the trade's own rate
+        {
+          const psw = pe.find((x) => x.name === "PoolSwapEvent");
+          const cIn = psw ? tokenOfCoin(coinOfCustody(String(psw.f.inCustody), e)) : null, cOut = psw ? tokenOfCoin(coinOfCustody(String(psw.f.outCustody), e)) : null;
+          const coll = tokenOfCoin(tr.collCoin);
+          const rp = psw && cIn && cOut ? crossRate(cIn, Number(big(psw.f.tokensIn)), cOut, Number(big(psw.f.tokensOut)), "the swap of the payout")
+            : coll ? usdRate(coll, Number(big(e.f.paidOutTokens)), usd(e.f.paidOutUsd), "the trade's payout (Jupiter's value of it)") : null;
+          if (rp) {
+            markIncomplete(rp, [...tr.posted.keys()]);
+            tr.incomplete ??= rp; tr.size = s.after; tr.lastSig = tx.signature;
+            if (s.after === 0n) { trades.delete(key); lastClose.set(key, ev); tradeClose.set(tr, ev); }
+            break;
+          }
+        }
         if (d.ret) {                                         // collateral taken out with no size removed: a return (or a sale if paid out in another coin)
           const parts: string[] = [];
           const wp = withdrawBack(tr, pe, parts);
@@ -865,6 +926,18 @@ export function buildEvents(txs: TxRow[], manual: ManualRow[], priceAt: PriceAt,
         record(finish());
         const what = `collateral ${posted.map(([t, q]) => `${units(t, q)} ${t}`).join(" + ") || "none"}; received ${rec.map((r) => `${units(r.t, r.raw)} ${r.t}`).join(" + ") || "nothing"}`;
         ev.note = d.full ? `position closed: ${what}` : `position partly closed (${pct(d.share)} of its collateral): ${what}`;
+        break;
+      }
+      case "small_receipt": {
+        // a small unrequested SOL receipt (above the dust limit, under 0.001 SOL; ledger/classify.ts): received at market
+        // value, labelled, no alert. Anything else moving with it is not that: held.
+        const sol = delta.get("SOL") ?? 0;
+        if (sol <= 0 || unpooled.length || [...delta].some(([t, r]) => t !== "SOL" && r !== 0)) { markIncomplete("a small receipt that is not only SOL coming in"); break; }
+        const p = unitPrice("SOL", tx.blockTime, tx.legs);
+        if (!p) { markIncomplete("no GBP price within 10 minutes for SOL (small unrequested receipt)"); break; }
+        const cost = units("SOL", sol) * p.gbp;
+        ev.acqs.push({ id: `${ev.id}:a0`, eventId: ev.id, token: "SOL", ts: tx.blockTime, date: ev.date, qty: sol, cost });
+        ev.note = `small unrequested receipt of ${units("SOL", sol)} SOL, received at market value (£${cost.toFixed(4)}); not a purchase, not a disposal`;
         break;
       }
       case "escrow_fund": case "escrow_return":
@@ -952,5 +1025,16 @@ export function buildEvents(txs: TxRow[], manual: ManualRow[], priceAt: PriceAt,
     const money = [...r.held].filter(([, q]) => q > 0).map(([t, q]) => `${units(t, q)} ${t}`).join(" + ") || "nothing";
     perpsNotes.push(`order ${short(k)} (position ${short(r.pos)}, made in ${r.sig.slice(0, 8)}): waiting, holding ${money} (${r.collateral > 0 ? "escrow and rent" : "rent"})`);
   }
+  // small unrequested receipts (each still booked at market value): more than 5 in a UK day, or over 0.001 SOL in a UK
+  // day in all, is a warning
+  const smallByDay = new Map<string, { n: number; raw: number }>();
+  for (const e of events) if (e.kind === "small_receipt" && !e.incomplete) {
+    const d = smallByDay.get(e.date) ?? { n: 0, raw: 0 };
+    d.n++; d.raw += e.acqs.reduce((s, a) => s + a.qty, 0);
+    smallByDay.set(e.date, d);
+  }
+  for (const [day, d] of smallByDay) if (d.n > SMALL_RECEIPTS_PER_DAY || d.raw > SMALL_RECEIPTS_SOL_PER_DAY)
+    warnings.push(`small unrequested receipts on ${day}: ${d.n}, ${units("SOL", d.raw)} SOL in all (${[d.n > SMALL_RECEIPTS_PER_DAY ? `more than ${SMALL_RECEIPTS_PER_DAY} in a day` : "",
+      d.raw > SMALL_RECEIPTS_SOL_PER_DAY ? "over 0.001 SOL in a day" : ""].filter(Boolean).join(", ")}): review who is sending them`);
   return { events, warnings, errors, errorEvents, holdings, stockPerps, perpsCloses, perpsOpen, perpsNotes, perpsSalesAtOpen, accepted };
 }
