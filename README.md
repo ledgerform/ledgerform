@@ -31,8 +31,8 @@ Solana (public RPC, read-only)
   -> classify: transfers, exchange deposits, swaps, DCA,        src/ledger/classify.ts
      Jupiter order-engine swaps, Jupiter Perps (open / close / TP-SL / limit / cancel), dust,
      small unrequested receipts, known spam with no effect, fees
-  -> value in GBP: Coinbase 1-minute candles, each trade from    src/ledger/prices.ts
-     its own minute
+  -> value in GBP: Coinbase 1-minute candles (Kraken's when       src/ledger/prices.ts
+     Coinbase has none), each trade from its own minute
   -> reconcile: ledger balances == on-chain balances, exactly    src/ledger.ts, ledger/reconcile.ts
   -> CGT events: acquisitions and disposals per token            src/pool/events.ts
   -> matching: same-day, then 30-day, then Section 104 pool      src/pool/cgt.ts
@@ -178,6 +178,8 @@ requests and DCA escrow), within dust tolerance; a mismatch is an error.
 - `config/counterparties.json`: exchange withdrawal addresses (label them from the exchange's own records) and
   Jupiter Recurring co-signers.
 - Manual entries: see "Manual entries" below.
+- `LEDGER_DB=/path/to/copy.db` runs the ledger, the pool and the export on that database instead of
+  `data/ledger.db` (e.g. a copy). The export's commit gate checks the same database it exports.
 - Small unrequested receipts are booked with no alert; more than 5 in a UK day, or over 0.001 SOL in a day in all, is
   a warning. Stored unknown transactions are classified again on every run, so a newer rule applies to them.
 - `config/accepted.json` (optional; copy `config/accepted.example.json`): unknown transactions you have checked, by
@@ -250,7 +252,9 @@ network access or Xero connection is needed. Covered:
 - Perps collateral (any pooled token) is treated as disposed at close for what comes back; network fees are small
   disposals and an incidental cost of the swap or close they belong to. Both need adviser confirmation.
 - A close of a position opened before the ledger's records (no open seen) is reported as an error.
-- GBP prices come from Coinbase 1-minute candles. A price more than 10 minutes from the transaction is never used:
+- GBP prices come from Coinbase 1-minute candles; when Coinbase has no candle for that minute, Kraken's 1-minute candle
+  is used instead (Kraken keeps only about the last 12 hours of them). A price more than 10 minutes from the transaction
+  is never used:
   the event is held for review instead (see Held, not guessed above).
 - UK rules for individuals only. Companies match differently: same day, then acquisitions in the nine days before a
   disposal, then the pool (HMRC CRYPTO41350). Ledgerform applies only the rules for individuals (CRYPTO22200);

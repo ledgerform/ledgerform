@@ -87,15 +87,19 @@ export function isSolanaAddress(s: string): boolean {
 /** address -> label (upper-cased config key). */
 export function ownWallets(w: Wallets): Record<string, string> {
   const out: Record<string, string> = {};
+  // every problem is collected, so one message names every bad entry
+  const bad: string[] = [];
   for (const [k, v] of Object.entries(w)) {
     if (k === "owners" || k === "scopes" || k.startsWith("_")) continue;
-    if (typeof v !== "string" || !isSolanaAddress(v))
-      throw new Error(`config/wallets.json: "${k}" is not a Solana address${typeof v === "string" && /^Fake/.test(v) ? " (it is the made-up example address)" : ""}: `
-        + `put your own public wallet address there (the example file's addresses are made up and will not work)`);
-    if (!/^[a-z]+$/.test(k)) throw new Error(`config/wallets.json: wallet key "${k}" must be lower-case letters (it becomes the label)`);
-    if (out[v]) throw new Error(`config/wallets.json: address for "${k}" is already listed as ${out[v]}`);
+    if (typeof v !== "string" || !isSolanaAddress(v)) {
+      bad.push(`"${k}" is not a Solana address${typeof v === "string" && /^Fake/.test(v) ? " (it is the made-up example address)" : ""}`); continue;
+    }
+    if (!/^[a-z]+$/.test(k)) { bad.push(`wallet key "${k}" must be lower-case letters (it becomes the label)`); continue; }
+    if (out[v]) { bad.push(`address for "${k}" is already listed as ${out[v]}`); continue; }
     out[v] = k.toUpperCase();
   }
+  if (bad.length) throw new Error(`config/wallets.json: ${bad.join("; ")}.${bad.some((b) => b.includes("not a Solana address"))
+    ? " Put your own public wallet address there (the example file's addresses are made up and will not work)." : ""}`);
   if (!Object.keys(out).length) throw new Error("config/wallets.json: no wallets configured");
   return out;
 }

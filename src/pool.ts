@@ -15,7 +15,9 @@ import { INDIVIDUALS_NOTICE } from "./notice.js";
 import { readAccepted } from "./ledger/accepted.js";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-export const DB_FILE = path.join(ROOT, "data", "ledger.db");
+/** The ledger database: LEDGER_DB if set, else data/ledger.db (the same for the ledger, the pool and the export). */
+import { DB_FILE } from "./ledger/config.js";
+export { DB_FILE };
 
 /** Dust tolerance for the pooled-vs-holdings check, in base units. */
 export const DUST: Record<Token, number> = { SOL: 10_000, USDC: 10, POL: 10, BTC: 10, ETH: 10, USDT: 10 };

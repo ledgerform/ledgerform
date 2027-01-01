@@ -124,3 +124,21 @@ test("manual entries: a fee (e.g. a card fee paid in pounds) and null for a poun
   assert.deepEqual(addManualEntries(db, [entry({ id: "card-fee", kind: "fee", asset: "GBP", amount: "-1.99", cost_gbp: null, consideration_gbp: null, fee_gbp: "1.99" }),
     entry({ id: "coin-fee", kind: "fee", asset: "USDC", amount: "-0.5", cost_gbp: null })]), ["card-fee", "coin-fee"]);
 });
+
+test("every bad address is named in one message, not just the first", () => {
+  assert.throws(() => ownWallets({ spot: "FakeSpotWa11et1111111111111111111111111111", perps: "FakePerpsWa11et111111111111111111111111111", owners: { spot: "personal", perps: "personal" } }),
+    (e: Error) => /"spot"/.test(e.message) && /"perps"/.test(e.message));
+});
+
+test("LEDGER_DB is the database for the pool and the export too (the export's gate reads the database it exports)", async () => {
+  const { execFileSync } = await import("node:child_process");
+  const { ROOT } = await import("./ledger/config.js");
+  const missing = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "lf-")), "other.db");
+  for (const script of ["pool.js", "xero-export-events.js"]) {
+    let out = "";
+    try { execFileSync(process.execPath, ["--disable-warning=ExperimentalWarning", path.join(ROOT, "dist", script)], { env: { ...process.env, LEDGER_DB: missing, HOME: path.dirname(missing) }, encoding: "utf8", stdio: "pipe" }); }
+    catch (e) { out = String((e as { stderr?: string }).stderr ?? "") + String((e as { stdout?: string }).stdout ?? ""); }
+    assert.match(out, /other\.db/, `${script} did not use LEDGER_DB`);
+    assert.equal(fs.existsSync(missing), false);
+  }
+});
