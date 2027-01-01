@@ -53,6 +53,8 @@ export class Ledger {
     this.db.exec(SCHEMA);
     // escrow sub-accounts (e.g. a DCA order's escrow) carry the address of the wallet they belong to
     try { this.db.exec("ALTER TABLE wallets ADD COLUMN parent TEXT"); } catch { /* column exists */ }
+    // sponsored swaps: the loan / swap / repayment rows carry their link (JSON, see ledger/sponsor.ts)
+    try { this.db.exec("ALTER TABLE classifications ADD COLUMN link TEXT"); } catch { /* column exists */ }
   }
 
   upsertWallet(address: string, label: string, owner: string, parent: string | null = null) {
@@ -103,11 +105,12 @@ export class Ledger {
   }
 
   saveClassification(signature: string, wallet: string, c: Classification) {
-    this.db.prepare(`INSERT INTO classifications (signature, wallet, type, counterparty, counterparty_label, rule, programs, notes, classified_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(signature, wallet) DO UPDATE SET type = excluded.type, counterparty = excluded.counterparty,
+    this.db.prepare(`INSERT INTO classifications (signature, wallet, type, counterparty, counterparty_label, rule, programs, notes, classified_at, link)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(signature, wallet) DO UPDATE SET type = excluded.type, counterparty = excluded.counterparty,
       counterparty_label = excluded.counterparty_label, rule = excluded.rule, programs = excluded.programs, notes = excluded.notes,
-      classified_at = excluded.classified_at`)
-      .run(signature, wallet, c.type, c.counterparty, c.counterpartyLabel, c.rule, c.programs.join(" "), c.notes, new Date().toISOString());
+      classified_at = excluded.classified_at, link = excluded.link`)
+      .run(signature, wallet, c.type, c.counterparty, c.counterpartyLabel, c.rule, c.programs.join(" "), c.notes, new Date().toISOString(),
+        c.link ? JSON.stringify(c.link) : null);
   }
 
   /** Escrow sub-accounts already registered (wallets.parent set): address, label, parent, and the input mint they were funded with. */
@@ -156,11 +159,30 @@ export class Ledger {
     return out;
   }
 
-  /** Native SOL balance before the wallet's first recorded transaction (0 for a wallet whose whole history is stored). */
+  /** Native SOL balance before the wallet's first recorded transaction (0 for a wallet whose whole history is stored).
+   *  Several SOL movements can share the first slot, and their stored order says nothing about the order they ran in:
+   *  the opening balance is where the one chain they form starts (each movement starts where another ended).
+   *  Throws if they do not form one chain (a gap, a fork, or more than one possible opening balance). */
   openingLamports(wallet: string): bigint {
-    const r = this.db.prepare(`SELECT m.pre_raw FROM movements m JOIN transactions t USING (signature, wallet)
-      WHERE m.wallet = ? AND m.mint = ? ORDER BY t.slot ASC LIMIT 1`).get(wallet, NATIVE_SOL) as { pre_raw: string } | undefined;
-    return r ? BigInt(r.pre_raw) : 0n;
+    const rows = this.db.prepare(`SELECT m.signature, m.pre_raw, m.post_raw FROM movements m JOIN transactions t USING (signature, wallet)
+      WHERE m.wallet = ? AND m.mint = ? AND t.slot = (SELECT MIN(t2.slot) FROM movements m2 JOIN transactions t2 USING (signature, wallet)
+        WHERE m2.wallet = ? AND m2.mint = ?)`).all(wallet, NATIVE_SOL, wallet, NATIVE_SOL) as { signature: string; pre_raw: string; post_raw: string }[];
+    if (rows.length <= 1) return rows[0] ? BigInt(rows[0].pre_raw) : 0n;
+    if (rows.length > 12) throw new Error(`openingLamports: ${rows.length} SOL movements in the first slot, too many to chain`);
+    const ms = rows.map((r) => ({ pre: BigInt(r.pre_raw), post: BigInt(r.post_raw) }));
+    // every order in which ALL the movements chain end to end; collect the distinct opening balances
+    const openings = new Set<bigint>();
+    const used = ms.map(() => false);
+    const walk = (at: bigint, left: number, start: bigint) => {
+      if (left === 0) { openings.add(start); return; }
+      ms.forEach((m, i) => { if (!used[i] && m.pre === at) { used[i] = true; walk(m.post, left - 1, start); used[i] = false; } });
+    };
+    ms.forEach((m, i) => { used[i] = true; walk(m.post, ms.length - 1, m.pre); used[i] = false; });
+    if (openings.size !== 1) {
+      const list = rows.map((r) => `${r.signature.slice(0, 8)} ${r.pre_raw}->${r.post_raw}`).join(", ");
+      throw new Error(`openingLamports: first-slot SOL movements do not form one chain (${openings.size ? "more than one possible opening" : "no chain"}): ${list}`);
+    }
+    return [...openings][0]!;
   }
 
   upsertManual(e: ManualEntry) {

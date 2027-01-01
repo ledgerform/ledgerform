@@ -14,6 +14,10 @@
 //  - DCA order escrows are synced as sub-accounts: each fill INSIDE the escrow is a dated disposal of the input and
 //    acquisition of the output (output kept in the escrow, or delivered to the wallet in the same transaction);
 //    funding the escrow and withdrawing from it are own-account transfers (no event, nothing counted twice).
+//  - sponsored swap (ledger/sponsor.ts links loan + swap + repayment): the SOL loan is not income and not a disposal,
+//    and repaying it is not a disposal either. The sponsor's fee is a small SOL disposal at market value AND an
+//    incidental cost of the swap (deducted from its proceeds); rent returned in the repayment is SOL acquired at market
+//    value and added to the swap's proceeds. Both are booked on the swap event (treatment to be confirmed by an adviser).
 //  - incomplete valuation: if any part of a swap, DCA fill or perps close cannot be valued (a token that is not pooled
 //    moved, or no price within 10 minutes of the transaction), NOTHING is booked for it (no gain or loss, no acquisition),
 //    an ERROR is raised and the event is marked "incomplete: needs review". A real value of zero (a liquidation: nothing
@@ -24,12 +28,15 @@
 //    POL is never given a market price (not the USDC price): its GBP value is recorded on the entry, else incomplete.
 //  - network fee paid by the wallet that cannot be valued: the event is incomplete, whatever its type.
 import { type Acq, type Disp, type Token, TOKENS } from "./cgt.js";
+import type { SponsorLink } from "../ledger/classify.js";
 
 export interface TxRow {
   signature: string; wallet: string; label: string; type: string; blockTime: number; feeLamports: number; walletPaidFee: boolean;
   legs: { symbol: string; deltaRaw: bigint; gbp: number | null; priceSource?: string }[];
   /** Set for rows of an escrow sub-account (e.g. a DCA order escrow): the owning wallet's address. */
   escrowOf?: string;
+  /** Set on the rows of a linked sponsored swap (loan, swap, repayment). */
+  link?: SponsorLink;
 }
 export interface ManualRow { id: string; kind: string; ts: number; asset: string; amount: string; costGbp: number | null; location: string; considerationGbp?: number | null; reference?: string | null }
 export interface Event {
@@ -83,6 +90,14 @@ export function buildEvents(txs: TxRow[], manual: ManualRow[], priceAt: PriceAt,
   const escDelta = (sig: string) => { const m = new Map<Token, number>();
     for (const r of escBySig.get(sig) ?? []) for (const l of r.legs) { const t = tokenOf(l.symbol); if (t) m.set(t, (m.get(t) ?? 0) + Number(l.deltaRaw)); }
     return m; };
+
+  // sponsored swaps: the rows of each link, by signature + wallet
+  const bySigWallet = new Map<string, TxRow>();
+  for (const t of txs) bySigWallet.set(`${t.signature}|${t.wallet}`, t);
+  const linked = (tx: TxRow, sig: string | undefined, type: string) => {
+    const r = sig ? bySigWallet.get(`${sig}|${tx.wallet}`) : undefined;
+    return r && r.type === type && r.link?.swap === tx.link?.swap ? r : undefined;
+  };
 
   type Item = { ts: number; tx?: TxRow; m?: ManualRow };
   const items: Item[] = [...txs.map((tx) => ({ ts: tx.blockTime, tx })), ...manual.map((m) => ({ ts: m.ts, m }))].sort((a, b) => a.ts - b.ts);
@@ -238,13 +253,37 @@ export function buildEvents(txs: TxRow[], manual: ManualRow[], priceAt: PriceAt,
           return { t, raw: -raw, mv: (p?.gbp ?? 0) * units(t, -raw) };
         });
         if (fee && !solP) missing.push("SOL (network fee)");
-        const problem = priceProblem(missing) ?? (given.length && !rec.length ? "nothing received that can be valued" : null);
-        if (problem) { markIncomplete(problem, []); break; }
+        // sponsored swap: the sponsor's fee is a cost of this swap, rent returned in the repayment is added back to it
+        let sFee = 0, sRent = 0, sNote = "", sProblem: string | null = null;
+        const sDisps: Disp[] = [], sAcqs: Acq[] = [];
+        if (tx.type === "swap" && tx.link?.role === "swap") {
+          const rp = linked(tx, tx.link.repay, "sponsor_repay"), ln = linked(tx, tx.link.loan, "sponsor_loan");
+          const p = rp ? unitPrice("SOL", rp.blockTime, rp.legs) : null;
+          if (!rp || !ln) sProblem = `sponsored swap without its ${!ln ? "loan" : "repayment"} row`;
+          else if (!p) sProblem = "no GBP price within 10 minutes for the sponsor fee / rent (SOL)";
+          else {
+            const fq = Number(tx.link.feeLamports), rq = Number(tx.link.rentLamports), d = ukDate(rp.blockTime);
+            sFee = units("SOL", fq) * p.gbp; sRent = units("SOL", rq) * p.gbp;
+            if (fq > 0) sDisps.push({ id: `${ev.id}:sponsor-fee`, eventId: ev.id, token: "SOL", ts: rp.blockTime, date: d, qty: fq, proceeds: sFee });
+            if (rq > 0) sAcqs.push({ id: `${ev.id}:rent`, eventId: ev.id, token: "SOL", ts: rp.blockTime, date: d, qty: rq, cost: sRent });
+            sNote = `; sponsored: loan ${units("SOL", Number(tx.link.loanLamports))} SOL repaid, fee ${units("SOL", fq)} SOL, rent back ${units("SOL", rq)} SOL`;
+          }
+        }
+        const problem = priceProblem(missing) ?? (given.length && !rec.length ? "nothing received that can be valued" : null) ?? sProblem;
+        if (problem) { markIncomplete(problem, tx.link?.role === "swap" ? ["SOL"] : []); break; }
         const totalRec = rec.reduce((s, r) => s + r.gbp, 0), totalMv = given.reduce((s, g) => s + g.mv, 0) || 1;
+        ev.disps.push(...sDisps); ev.acqs.push(...sAcqs);
         given.forEach((g, i) => ev.disps.push({ id: `${ev.id}:d${i}`, eventId: ev.id, token: g.t, ts: tx.blockTime, date: ev.date, qty: g.raw,
-          proceeds: (totalRec - feeGbp) * (g.mv / totalMv) }));
+          proceeds: (totalRec - feeGbp - sFee + sRent) * (g.mv / totalMv) }));
         addAcqs(rec);
-        ev.note = `swap: gave ${given.map((g) => `${units(g.t, g.raw)} ${g.t}`).join(" + ")}, received ${rec.map((r) => `${units(r.t, r.raw)} ${r.t}`).join(" + ")}`;
+        ev.note = `swap: gave ${given.map((g) => `${units(g.t, g.raw)} ${g.t}`).join(" + ")}, received ${rec.map((r) => `${units(r.t, r.raw)} ${r.t}`).join(" + ")}${sNote}`;
+        break;
+      }
+      case "sponsor_loan": case "sponsor_repay": {
+        // nothing pooled here: the loan nets to zero, and the fee and rent are booked on the linked swap
+        if (!linked(tx, tx.link?.swap, "swap")?.link) errors.push(`${tx.signature.slice(0, 8)} ${tx.label}: ${tx.type} whose linked sponsored swap is not in the ledger`);
+        ev.note = tx.type === "sponsor_loan" ? "sponsor loan of SOL for a swap (not income, not a disposal)"
+          : "sponsor loan repaid (not a disposal; the fee and any rent returned are on the swap)";
         break;
       }
       case "perps_open": case "perps_collateral": {

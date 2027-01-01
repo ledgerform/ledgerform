@@ -11,6 +11,8 @@ import { INDIVIDUALS_NOTICE } from "./notice.js";
 import { DATA_DIR, DB_FILE, loadCounterparties, loadWallets, MINTS, NATIVE_SOL, ownWallets, USDC_MINT, WSOL_MINT } from "./ledger/config.js";
 import { Ledger, units, type ManualEntry } from "./ledger/db.js";
 import { extract } from "./ledger/extract.js";
+import { linkSponsoredSwaps } from "./ledger/sponsor.js";
+import { recLine, type RecRow, solRow } from "./ledger/reconcile.js";
 import { pricesAt } from "./ledger/prices.js";
 import { type Valuation, valuationLine, valueMovements } from "./ledger/valuation.js";
 import { getBalance, getTokenBalances, getTransaction, newSignatures, rpcCalls } from "./ledger/solana.js";
@@ -90,7 +92,27 @@ function reclassify(): number {
 /** Values movements, retrying every missing price within the run's time limit (ledger/valuation.ts). */
 const value = () => valueMovements(ledger, (ts, until) => pricesAt(ts, until));
 
-interface RecRow { wallet: string; mint: string; chain: bigint; ledger: bigint; pass: boolean }
+/** Link sponsored swaps (loan + swap + repayment) per wallet. Each candidate row is classified on its own again first,
+ *  so a link that no longer holds (e.g. a second possible match arrived) goes back to its own classification. */
+function relinkSponsored(): number {
+  let changed = 0;
+  for (const addr of Object.keys(own)) {
+    if (escrows[addr]) continue;
+    const sigs = ledger.db.prepare(`SELECT t.signature, c.type, c.link FROM transactions t JOIN classifications c USING (signature, wallet)
+      WHERE t.wallet = ? AND c.type IN ('unknown', 'swap', 'sponsor_loan', 'sponsor_repay') ORDER BY t.slot, t.signature`).all(addr) as
+      { signature: string; type: string; link: string | null }[];
+    const rows = sigs.flatMap((r) => { const tx = ledger.raw(r.signature); if (!tx) return [];
+      const x = extract(tx, addr); return [{ x, c: classify(x, context()), stored: r }]; });
+    const links = linkSponsoredSwaps(rows);
+    for (const r of rows) {
+      const c = links.get(r.x.signature) ?? r.c;
+      if (c.type === r.stored.type && (c.link ? JSON.stringify(c.link) : null) === r.stored.link) continue;
+      ledger.saveClassification(r.x.signature, addr, c);
+      changed++;
+    }
+  }
+  return changed;
+}
 
 async function reconcile(): Promise<RecRow[]> {
   const out: RecRow[] = [];
@@ -98,8 +120,7 @@ async function reconcile(): Promise<RecRow[]> {
     const bal = await getBalance(addr);
     const tok = await getTokenBalances(addr);
     const lb = ledger.balances(addr, Math.max(bal.slot, tok.slot));
-    const sol = (lb.get(NATIVE_SOL) ?? 0n) + ledger.openingLamports(addr);
-    out.push({ wallet: label, mint: NATIVE_SOL, chain: bal.lamports, ledger: sol, pass: sol === bal.lamports });
+    out.push(solRow(ledger, addr, label, bal.lamports, lb));
     const mints = new Set([...tok.byMint.keys(), ...[...lb.keys()].filter((m) => m !== NATIVE_SOL)]);
     for (const m of mints) {
       const c = tok.byMint.get(m) ?? 0n, l = lb.get(m) ?? 0n;
@@ -110,7 +131,7 @@ async function reconcile(): Promise<RecRow[]> {
 }
 
 const sym = (m: string) => MINTS[m]?.symbol ?? `${m.slice(0, 6)}…`;
-const fmt = (m: string, raw: bigint) => units(raw, MINTS[m]?.decimals);
+const fmt = (m: string, raw: bigint | null) => (raw === null ? "ERROR" : units(raw, MINTS[m]?.decimals));
 
 function summary(newTxs: { sig: string; wallet: string }[], rec: RecRow[], val: Valuation, now: Date) {
   const types = ledger.db.prepare(`SELECT c.type, w.label, COUNT(*) n FROM classifications c JOIN wallets w ON w.address = c.wallet
@@ -151,6 +172,7 @@ function summary(newTxs: { sig: string; wallet: string }[], rec: RecRow[], val: 
     "| wallet | asset | on-chain | ledger | result |",
     "|---|---|---:|---:|---|",
     ...rec.map((r) => `| ${r.wallet} | ${sym(r.mint)} | ${fmt(r.mint, r.chain)} | ${fmt(r.mint, r.ledger)} | ${r.pass ? "PASS" : "**FAIL**"} |`),
+    ...rec.filter((r) => r.error).map((r) => `\n- **${r.wallet} ${sym(r.mint)}: ${r.error}**`),
     "",
     "## Unknowns (need review)",
     "",
@@ -166,7 +188,7 @@ function summary(newTxs: { sig: string; wallet: string }[], rec: RecRow[], val: 
   const counts = [...byType].map(([t, c]) => `${t} ${Object.values(c).reduce((a, b) => a + b, 0)}`).join(", ");
   const short = [INDIVIDUALS_NOTICE,
     `SOL ledger ${now.toISOString().slice(0, 16).replace("T", " ")} UTC: ${newTxs.length} new tx, ${total} stored.`,
-    `Reconciliation ${recPass ? "PASS" : "FAIL"} (${rec.filter((r) => r.pass).length}/${rec.length}).${recPass ? "" : " Mismatch: " + rec.filter((r) => !r.pass).map((r) => `${r.wallet} ${sym(r.mint)}`).join(", ")}`,
+    recLine(rec, sym),
     `Types: ${counts}.`,
     `Unknowns: ${unknowns.length}${newUnknowns.length ? ` (${newUnknowns.length} new)` : ""}. Unlinked exchange deposits: ${unlinked}.`,
     valuationLine(val),
@@ -189,12 +211,14 @@ async function main(): Promise<number> {
   let newTxs = await sync();
   // a deposit seen in this run may have revealed a new order escrow: sync its history too (bounded)
   for (let pass = 0; pass < 3 && addEscrows() > 0; pass++) { log("new DCA escrow(s) found; syncing them"); newTxs = [...newTxs, ...await sync()]; }
+  const relinked = relinkSponsored();
+  if (relinked) log(`sponsored swaps: ${relinked} classification(s) linked or unlinked`);
   const val = await value();
   let rec = await reconcile();
   if (!rec.every((r) => r.pass)) {
     // A transaction may have landed between sync and the balance read: sync once more and re-check.
     const more = await sync();
-    if (more.length) { newTxs = [...newTxs, ...more]; await value(); rec = await reconcile(); }
+    if (more.length) { newTxs = [...newTxs, ...more]; relinkSponsored(); await value(); rec = await reconcile(); }
   }
   const s = summary(newTxs, rec, val, now);
   const dir = path.join(DATA_DIR, "summaries");

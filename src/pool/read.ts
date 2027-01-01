@@ -9,8 +9,9 @@ export function readTxs(db: DatabaseSync): TxRow[] {
   // wallets.parent (escrow sub-accounts) is added by the ledger run; a database not yet migrated simply has no escrows
   const hasParent = (db.prepare("PRAGMA table_info(wallets)").all() as { name: string }[]).some((c) => c.name === "parent");
   const parentCol = hasParent ? "w.parent" : "NULL";
+  const hasLink = (db.prepare("PRAGMA table_info(classifications)").all() as { name: string }[]).some((c) => c.name === "link");
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const rows = db.prepare(`SELECT t.signature, t.wallet, COALESCE(p.label, w.label) AS label, w.owner, ${parentCol} AS parent, c.type, t.block_time, t.fee_lamports, t.fee_payer
+  const rows = db.prepare(`SELECT t.signature, t.wallet, COALESCE(p.label, w.label) AS label, w.owner, ${parentCol} AS parent, c.type, ${hasLink ? "c.link" : "NULL"} AS link, t.block_time, t.fee_lamports, t.fee_payer
     FROM transactions t JOIN wallets w ON w.address = t.wallet LEFT JOIN wallets p ON p.address = ${parentCol}
     JOIN classifications c ON c.signature = t.signature AND c.wallet = t.wallet
     ORDER BY t.block_time, t.signature`).all() as any[];
@@ -28,7 +29,8 @@ export function readTxs(db: DatabaseSync): TxRow[] {
         ...(q ? { priceSource: `${q.source} (${q.ageMin} min away)` } : {}) };
     });
     return { signature: r.signature, wallet: r.wallet, label: r.label, type: r.type, blockTime: Number(r.block_time),
-      feeLamports: Number(r.fee_lamports), walletPaidFee: r.fee_payer === r.wallet, legs: ls, escrowOf: r.parent ?? undefined };
+      feeLamports: Number(r.fee_lamports), walletPaidFee: r.fee_payer === r.wallet, legs: ls, escrowOf: r.parent ?? undefined,
+      ...(r.link ? { link: JSON.parse(r.link) } : {}) };
   });
 }
 

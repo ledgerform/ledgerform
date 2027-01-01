@@ -7,6 +7,7 @@ export type TxType =
   | "deposit_from_exchange" | "withdraw_to_exchange" | "internal_transfer" | "swap"
   | "perps_open" | "perps_close" | "perps_collateral" | "perps_tpsl" | "perps_limit_place" | "perps_request_cancel"
   | "dca_deposit" | "dca_fill" | "dca_withdraw" | "escrow_fund" | "escrow_return"
+  | "sponsor_loan" | "sponsor_repay"
   | "fee_only" | "dust_spam" | "unknown";
 
 export interface Context {
@@ -27,6 +28,18 @@ export interface Classification {
   programs: string[];
   notes: string;
   learnedOrder?: { account: string; inputMint: string };
+  /** Set on the three rows of a sponsored swap (loan, swap, repayment); see ledger/sponsor.ts. */
+  link?: SponsorLink;
+}
+
+/** A sponsored swap: a sponsor lends the wallet SOL, the wallet swaps, then repays the loan (plus a small fee) to the
+ *  sponsor, and rent from a closed account may come back to the wallet. Lamport amounts are integer strings. */
+export interface SponsorLink {
+  role: "loan" | "swap" | "repay";
+  sponsor: string; loan: string; swap: string; repay: string;
+  loanLamports: string; feeLamports: string; rentLamports: string;
+  /** Where the fee went (null: no fee). feeToThirdAddress: not the sponsor, so it is flagged for review. */
+  feeRecipient: string | null; feeToThirdAddress: boolean;
 }
 
 const short = (a: string) => `${a.slice(0, 6)}…`;

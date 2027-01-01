@@ -26,7 +26,7 @@ Solana (public RPC, read-only)
   -> classify: transfers, exchange deposits, swaps, DCA,        src/ledger/classify.ts
      Jupiter Perps (open / close / TP-SL / limit / cancel), dust, fees
   -> value in GBP: Coinbase 1-minute candles                    src/ledger/prices.ts
-  -> reconcile: ledger balances == on-chain balances, exactly    src/ledger.ts
+  -> reconcile: ledger balances == on-chain balances, exactly    src/ledger.ts, ledger/reconcile.ts
   -> CGT events: acquisitions and disposals per token            src/pool/events.ts
   -> matching: same-day, then 30-day, then Section 104 pool      src/pool/cgt.ts
   -> one DRAFT manual journal per event                          src/xero/event-journals.ts
@@ -83,6 +83,7 @@ Xero:
 | Network / exchange fee paid in tokens | small disposal at market value; cost booked to gain/loss |
 | Asset swapped on another chain (manual `swap_out` + `swap_in` sharing a `reference`) | one journal: Dr token in at value, Cr token out at pooled cost, gain/loss balances |
 | DCA order fill (inside the order's escrow) | like a swap: Dr output token at value, Cr input token at pooled cost, gain/loss balances |
+| Sponsored swap (a sponsor lends the wallet SOL, the wallet swaps, then repays the sponsor) | one journal on the swap: the loan and its repayment are not disposals; the sponsor's fee is a small SOL disposal and a cost of the swap; rent returned in the repayment is added to the swap's proceeds (adviser to confirm) |
 | Transfers between own wallets, exchange deposits, collateral posted, TP/SL rents, limit place/cancel, DCA escrow funding/withdrawal | no journal (not disposals) |
 
 Holdings are carried at pooled cost per token, so the holdings accounts equal the Section 104 pool cost
@@ -133,6 +134,12 @@ network access or Xero connection is needed. Covered:
 
 ## Limits
 
+- A sponsored swap is linked only when every rule holds and exactly one match exists: the repayment returns the exact
+  loan to the sponsor, with at most one fee of up to 0.001 SOL (to the sponsor, or to one other address, which is
+  noted for review) and at most 0.005 SOL of rent back; anything else stays as classified on its own.
+- Opening balance: when several SOL movements share a wallet's first recorded slot, the balance before them is worked
+  out from how they chain (each starts where another ended). If they do not form one chain, the reconciliation for
+  that wallet fails and the summary says so.
 - Solana only; SOL, wSOL and USDC pooled from chain data. Assets held on other chains (e.g. POL) can be pooled from
   manual entries (`acquisition`, `disposal` with proceeds, linked `swap_out`/`swap_in`); their chains are not read. Jupiter Perps and Jupiter Recurring patterns are recognised,
   as are wallet-signed swaps routed through the Jupiter or DFlow aggregators;
