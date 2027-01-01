@@ -59,9 +59,9 @@ test("SOL collateral behaviour unchanged: disposed as SOL, proceeds = value rece
 test("partial-close pattern: the first close disposes all collateral, a second close with none left is an ERROR", () => {
   const b = buildEvents([
     depositSol,
-    tx({ signature: "FakeOpenP111111", legs: [{ symbol: "SOL", deltaRaw: -400_005_000n, gbp: -17.6 }] }),
-    tx({ signature: "FakeCloseP11111", type: "perps_close", blockTime: 1797601000, walletPaidFee: false, legs: [{ symbol: "SOL", deltaRaw: 200_000_000n, gbp: 8.8 }] }),
-    tx({ signature: "FakeCloseP22222", type: "perps_close", blockTime: 1797602000, walletPaidFee: false, legs: [{ symbol: "SOL", deltaRaw: 205_000_000n, gbp: 9.02 }] }),
+    tx({ signature: "FakeOpenP111111", legs: [{ symbol: "SOL", deltaRaw: -400_005_000n, gbp: -16.4 }] }),
+    tx({ signature: "FakeCloseP11111", type: "perps_close", blockTime: 1797601000, walletPaidFee: false, legs: [{ symbol: "SOL", deltaRaw: 200_000_000n, gbp: 8.2 }] }),
+    tx({ signature: "FakeCloseP22222", type: "perps_close", blockTime: 1797602000, walletPaidFee: false, legs: [{ symbol: "SOL", deltaRaw: 205_000_000n, gbp: 8.41 }] }),
   ], [solLot], price);
   assert.equal(b.errors.length, 1);
   assert.match(b.errors[0]!, /FakeClos.*no matched collateral/);

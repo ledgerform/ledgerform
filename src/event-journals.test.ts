@@ -38,25 +38,25 @@ import { adjustmentJournal, diffJournal, remainingCorrection } from "./xero/even
 const codes = { SOL_HOLD: "SOLHT", USDC_HOLD: "USDCHT", POL_HOLD: "POLHT", GAINLOSS: "SOLGT", FUNDING: "850" } as const;
 
 test("changed check: only account+option pairs that differ are reported", () => {
-  const [j] = journalsFor([], [{ ...lot, costGbp: 149.7 }]);
-  const demo = [{ code: "USDCHT", pence: 15000, option: "CUSTODIAL" }, { code: "850", pence: -15000, option: "CUSTODIAL" }];
+  const [j] = journalsFor([], [{ ...lot, costGbp: 118.4 }]);
+  const demo = [{ code: "USDCHT", pence: 12000, option: "CUSTODIAL" }, { code: "850", pence: -12000, option: "CUSTODIAL" }];
   const d = diffJournal(j!, demo, codes);
-  assert.deepEqual(d.map((r) => [r.acct, r.have, r.want]), [["FUNDING", -15000, -14970], ["USDC_HOLD", 15000, 14970]]);
-  assert.deepEqual(diffJournal(j!, [{ code: "USDCHT", pence: 14970, option: "CUSTODIAL" }, { code: "850", pence: -14970, option: "CUSTODIAL" }], codes), []);
+  assert.deepEqual(d.map((r) => [r.acct, r.have, r.want]), [["FUNDING", -12000, -11840], ["USDC_HOLD", 12000, 11840]]);
+  assert.deepEqual(diffJournal(j!, [{ code: "USDCHT", pence: 11840, option: "CUSTODIAL" }, { code: "850", pence: -11840, option: "CUSTODIAL" }], codes), []);
 });
 
 test("correction: balances, lists the refs, and is not needed once an ADJ draft covers it", () => {
-  const rows = [{ acct: "USDC_HOLD" as const, option: "CUSTODIAL", have: 15000, want: 14970 }, { acct: "FUNDING" as const, option: "CUSTODIAL", have: -15000, want: -14970 }];
+  const rows = [{ acct: "USDC_HOLD" as const, option: "CUSTODIAL", have: 12000, want: 11840 }, { acct: "FUNDING" as const, option: "CUSTODIAL", have: -12000, want: -11840 }];
   const rem = remainingCorrection(rows, [], codes);
-  const adj = adjustmentJournal("2026-12-18", rem, ["[SOLX-M-x]"], "lot cost corrected")!;
-  assert.equal(adj.ref, "[SOLX-ADJ-20261218]");
+  const adj = adjustmentJournal("2026-03-14", rem, ["[SOLX-M-x]"], "lot cost corrected")!;
+  assert.equal(adj.ref, "[SOLX-ADJ-20260314]");
   assert.equal(sum(adj.lines.map((l) => l.pence)), 0);
   assert.match(adj.narration, /\[SOLX-M-x\].*lot cost corrected/);
   const covered = remainingCorrection(rows, adj.lines.map((l) => ({ code: codes[l.acct], pence: l.pence, option: l.option })), codes);
   assert.equal(covered.size, 0);
-  assert.equal(adjustmentJournal("2026-12-18", covered, [], "x"), null);
+  assert.equal(adjustmentJournal("2026-03-14", covered, [], "x"), null);
   const partial = remainingCorrection(rows, [{ code: "USDCHT", pence: -10, option: "CUSTODIAL" }], codes);
-  assert.equal(partial.get("USDC_HOLD|CUSTODIAL"), -20);
+  assert.equal(partial.get("USDC_HOLD|CUSTODIAL"), -150);                 // (11840 - 12000) - (-10)
 });
 
 test("a GBP-only manual entry (card fee) is skipped quietly by pooling", () => {

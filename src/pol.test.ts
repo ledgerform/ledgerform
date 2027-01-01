@@ -8,18 +8,18 @@ import { buildEventJournals } from "./xero/event-journals.js";
 
 const price = (t: string) => ({ gbp: t === "SOL" ? 40 : 0.8, source: "test" });
 const ts = (iso: string) => Date.parse(iso) / 1000;
-const M = (o: Partial<ManualRow>): ManualRow => ({ id: "x", kind: "acquisition", ts: ts("2026-01-10T12:00:00Z"), asset: "POL", amount: "0", costGbp: null, location: "Example Exchange", ...o });
+const M = (o: Partial<ManualRow>): ManualRow => ({ id: "x", kind: "acquisition", ts: ts("2026-02-03T12:00:00Z"), asset: "POL", amount: "0", costGbp: null, location: "Example Exchange", ...o });
 const near = (a: number, b: number, eps = 1e-9) => assert.ok(Math.abs(a - b) < eps, `${a} != ${b}`);
 
 const manual: ManualRow[] = [
   M({ id: "pol-buy", amount: "1000", costGbp: 100 }),                                                                   // 1000 POL for £100
-  M({ id: "pol-send-fee", kind: "disposal", ts: ts("2026-01-18T13:00:00Z"), amount: "-0.5", considerationGbp: 0.05 }), // network fee on the move to Polygon
-  M({ id: "pol-swap-out", kind: "swap_out", reference: "polswap", ts: ts("2026-12-18T17:50:00Z"), amount: "-900", considerationGbp: 40, location: "POL to Solana USDC" }), // cross-chain swap
-  M({ id: "usdc-from-swap", kind: "swap_in", reference: "polswap", asset: "USDC", ts: ts("2026-12-18T17:50:30Z"), amount: "50", costGbp: 40, location: "POL to Solana USDC" }),
+  M({ id: "pol-send-fee", kind: "disposal", ts: ts("2026-02-09T13:00:00Z"), amount: "-0.5", considerationGbp: 0.05 }), // network fee on the move to Polygon
+  M({ id: "pol-swap-out", kind: "swap_out", reference: "polswap", ts: ts("2026-10-07T09:12:00Z"), amount: "-900", considerationGbp: 40, location: "POL to Solana USDC" }), // cross-chain swap
+  M({ id: "usdc-from-swap", kind: "swap_in", reference: "polswap", asset: "USDC", ts: ts("2026-10-07T09:12:30Z"), amount: "50", costGbp: 40, location: "POL to Solana USDC" }),
 ];
 // the swapped USDC arrives in the Solana wallet: custody move (not a disposal)
 const arrival: TxRow = { signature: "FakeArrival111111", wallet: "FakeStocksWa11et111111111111111111111111", label: "STOCKS", type: "deposit_from_exchange",
-  blockTime: ts("2026-12-18T17:51:30Z"), feeLamports: 5000, walletPaidFee: false, legs: [{ symbol: "USDC", deltaRaw: 50_000_000n, gbp: 40 }] };
+  blockTime: ts("2026-10-07T09:13:30Z"), feeLamports: 5000, walletPaidFee: false, legs: [{ symbol: "USDC", deltaRaw: 50_000_000n, gbp: 40 }] };
 
 test("POL: buy, fee and cross-chain swap out give the right POL loss; USDC enters at the swap value; pools equal holdings", () => {
   const b = buildEvents([arrival], manual, price);

@@ -2,6 +2,14 @@
 
 Ledgerform is a trading name of JonAdamLabs Ltd, a company registered in England and Wales (company number 17643901).
 
+> **For individuals only.** Ledgerform applies HMRC's capital gains matching rules for **individuals**: same-day,
+> then the 30-day rule, then the Section 104 pool (HMRC Cryptoassets Manual CRYPTO22200 onwards). **Do not use it for
+> a company.** Companies match differently: same day, then acquisitions in the nine days before a disposal, then the
+> pool (HMRC CRYPTO41350). Ledgerform applies only the rules for individuals (CRYPTO22200). Wallets and manual entries
+> marked `business:<entity>` are refused. The same notice is printed first on screen and in every report (the ledger
+> summary, the CGT report and its CSV: the first line of the CSV is this notice, not data). Each Xero journal's
+> description says "UK individual CGT rules" straight after its reference.
+
 Turns the public on-chain history of your Solana wallets into a GBP ledger, applies UK capital gains matching
 rules for individuals, and exports the result to Xero as **draft** manual journals, one per event, in a Xero
 **demo** organisation.
@@ -31,12 +39,14 @@ Solana (public RPC, read-only)
 - **Drafts only.** Journals are created with status `DRAFT`; nothing is ever posted, edited or deleted.
 - **Demo organisations only.** The exporter refuses to write unless exactly one organisation is connected, it is
   on the allow list in `src/xero-export-events.ts`, and Xero reports it as a demo company (`IsDemoCompany`).
-- **Idempotent.** Each journal's narration starts with a reference built from the transaction signature (or the
-  manual entry id); existing references are skipped, so re-runs and a reset demo company are safe.
+- **No duplicates on a re-run.** Each journal's narration starts with a reference built from the transaction
+  signature (or the manual entry id); references already in Xero are skipped, so running again does not write a
+  journal twice. If the demo company is reset, none of the references are there any more, so the next `--commit`
+  writes every journal again as a new draft.
 - **Changed check.** A dry run compares every journal already in Xero with the current build and reports
   differences. `--commit --adjust "reason"` adds one dated correcting draft instead of editing anything.
-- **Personal and business wallets are never mixed.** Each wallet has an owner (`personal` or
-  `business:<entity>`); the pooling and export here are for personal wallets.
+- **Individuals only.** Each wallet and manual entry has an owner. Only `personal` is accepted; anything marked
+  `business:<entity>` stops the pooling with an error that says why.
 - **Your secrets stay outside the repo.** Xero credentials and tokens live in `~/.ledgerform/` (mode 600).
 
 ## Quick start (against Xero's Demo Company)
@@ -81,6 +91,11 @@ Holdings are carried at pooled cost per token, so the holdings accounts equal th
 is treated as disposed of for the market value of everything received back, less the network fee, and the tokens
 received are acquired at market value. Collateral withdrawals return the token. *v1 assumption, for adviser review.*
 
+**GBP values.** Each coin in a swap or close is valued from the GBP value stored with that movement, or else from
+the stored Coinbase 1-minute price nearest to it, if that is within 10 minutes. If neither exists, that coin is
+valued at **£0**, with no error or warning: check the `price_source` column of the CSV. A manual exchange fee with no
+price within 10 minutes is left out of the pool, with a warning.
+
 **Checks that stop a run passing quietly:** a close with no matched collateral (a partial close, a missing open, an
 unsupported pattern) and any token movement the engine does not pool are reported as **errors**. Every run also
 checks pooled quantity per token against everything owned (wallet balances, custodial lots, amounts in positions,
@@ -89,7 +104,7 @@ requests and DCA escrow), within dust tolerance; a mismatch is an error.
 ## Configuration
 
 - `config/wallets.json`: each lower-case key is a wallet (its upper-cased key is the label used for tracking);
-  `owners` maps label to `personal` or `business:<entity>`.
+  `owners` maps label to `personal`. A wallet marked `business:<entity>` is refused (individuals only).
   `scopes` marks special wallets: `"<key>": "stock-perps"` means perps in that wallet are stock perps, which are
   non-crypto derivatives: each settlement is reported with its P&L and flagged "separate treatment, adviser to confirm".
   The crypto collateral rule is not applied to them; only the USDC moving in and out is pooled.
@@ -126,8 +141,11 @@ network access or Xero connection is needed. Covered:
   disposals and an incidental cost of the swap or close they belong to. Both need adviser confirmation.
 - Partial closes are not yet disposed of in proportion: the first close disposes of all collateral and a later close
   in the same position is reported as an error.
-- GBP prices come from Coinbase 1-minute candles; gaps longer than 10 minutes are reported, not guessed.
-- UK rules for individuals only. Companies use different rules.
+- GBP prices come from Coinbase 1-minute candles. A coin in a swap or close with no stored value and no price within
+  10 minutes is valued at £0 without a warning (see GBP values above).
+- UK rules for individuals only. Companies match differently: same day, then acquisitions in the nine days before a
+  disposal, then the pool (HMRC CRYPTO41350). Ledgerform applies only the rules for individuals (CRYPTO22200);
+  wallets marked as a business are refused.
 
 ## Licence
 

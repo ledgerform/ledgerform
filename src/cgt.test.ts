@@ -47,12 +47,12 @@ const tx = (o: Partial<TxRow>): TxRow => ({ signature: "SIG00000000", wallet: W,
 const price = () => ({ gbp: 100, source: "test" });
 
 test("swap: disposal of the token given, proceeds = value received less fee; token received acquired", () => {
-  const { events } = buildEvents([tx({ legs: [{ symbol: "USDC", deltaRaw: -10_000_000n, gbp: -8.00 }, { symbol: "SOL", deltaRaw: 79_995_000n, gbp: 8.00 }] })], [], price);
+  const { events } = buildEvents([tx({ legs: [{ symbol: "USDC", deltaRaw: -10_000_000n, gbp: -8.00 }, { symbol: "SOL", deltaRaw: 64_995_000n, gbp: 8.00 }] })], [], price);
   const e = events[0]!;
   const usdc = e.disps.find((d) => d.token === "USDC")!;
   assert.equal(usdc.qty, 10_000_000);
   const solAcq = e.acqs.find((a) => a.token === "SOL")!;
-  assert.equal(solAcq.qty, 79_995_000 + 5000);                    // gross received (fee added back)
+  assert.equal(solAcq.qty, 64_995_000 + 5000);                    // gross received (fee added back)
   near(usdc.proceeds, solAcq.cost - e.disps.find((d) => d.id.endsWith(":fee"))!.proceeds);
 });
 
@@ -82,8 +82,8 @@ test("perps: collateral posted at open is disposed at close for what came back (
 test("perps: SOL returned inside the close first settles open TP/SL escrow (no double count)", () => {
   const { events } = buildEvents([
     tx({ type: "perps_open", legs: [{ symbol: "SOL", deltaRaw: -300_005_000n, gbp: -12 }] }),
-    tx({ type: "perps_tpsl", blockTime: 1797000100, legs: [{ symbol: "SOL", deltaRaw: -1_913_000n, gbp: -0.08 }] }),
-    tx({ type: "perps_close", blockTime: 1797050000, walletPaidFee: false, legs: [{ symbol: "USDC", deltaRaw: 17_000_000n, gbp: 13 }, { symbol: "SOL", deltaRaw: 1_908_000n, gbp: 0.08 }] }),
+    tx({ type: "perps_tpsl", blockTime: 1797000100, legs: [{ symbol: "SOL", deltaRaw: -2_113_000n, gbp: -0.08 }] }),
+    tx({ type: "perps_close", blockTime: 1797050000, walletPaidFee: false, legs: [{ symbol: "USDC", deltaRaw: 17_000_000n, gbp: 13 }, { symbol: "SOL", deltaRaw: 2_108_000n, gbp: 0.08 }] }),
   ], [], price);
   const close = events[2]!;
   assert.deepEqual(close.acqs.map((a) => a.token), ["USDC"]);    // the SOL was the TP/SL rent coming back

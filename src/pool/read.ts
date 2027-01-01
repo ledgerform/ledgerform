@@ -1,5 +1,6 @@
 // Read ledger.db into pooling inputs (read-only).
 import type { DatabaseSync } from "node:sqlite";
+import { INDIVIDUALS_NOTICE } from "../notice.js";
 import type { Token } from "./cgt.js";
 import type { ManualRow, PriceAt, TxRow } from "./events.js";
 
@@ -14,7 +15,7 @@ export function readTxs(db: DatabaseSync): TxRow[] {
     ORDER BY t.block_time, t.signature`).all() as any[];
   const legs = db.prepare("SELECT symbol, delta_raw, gbp_value FROM movements WHERE signature = ? AND wallet = ?");
   return rows.map((r) => {
-    if (r.owner !== "personal") throw new Error(`wallet ${r.label} owner ${r.owner}: pooling here is for personal wallets only`);
+    if (r.owner !== "personal") throw new Error(`wallet ${r.label} is marked ${r.owner}: refused. ${INDIVIDUALS_NOTICE}`);
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const ls = (legs.all(r.signature, r.wallet) as any[]).map((l) => ({ symbol: l.symbol as string, deltaRaw: BigInt(l.delta_raw), gbp: l.gbp_value === null ? null : Number(l.gbp_value) }));
     return { signature: r.signature, wallet: r.wallet, label: r.label, type: r.type, blockTime: Number(r.block_time),
@@ -25,7 +26,7 @@ export function readTxs(db: DatabaseSync): TxRow[] {
 export function readManual(db: DatabaseSync): ManualRow[] {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   return (db.prepare("SELECT id, owner, kind, ts, asset, amount, cost_gbp, consideration_gbp, location, reference FROM manual_entries ORDER BY ts").all() as any[]).map((m) => {
-    if (m.owner !== "personal") throw new Error(`manual ${m.id} owner ${m.owner}: personal only`);
+    if (m.owner !== "personal") throw new Error(`manual entry ${m.id} is marked ${m.owner}: refused. ${INDIVIDUALS_NOTICE}`);
     return { id: m.id, kind: m.kind, ts: Number(m.ts), asset: m.asset, amount: m.amount, costGbp: m.cost_gbp === null ? null : Number(m.cost_gbp), location: m.location,
       considerationGbp: m.consideration_gbp === null ? null : Number(m.consideration_gbp), reference: m.reference ?? null };
   });

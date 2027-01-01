@@ -6,6 +6,7 @@ import fs from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import { DB_FILE, runPool } from "./pool.js";
+import { INDIVIDUALS_NOTICE } from "./notice.js";
 import { checkOrg, getToken, loadEnv, validation, XeroClient } from "./xero/client.js";
 import { type Acct, adjustmentJournal, buildEventJournals, type DemoLine, diffJournal, type DiffRow, type EvJournal, remainingCorrection } from "./xero/event-journals.js";
 
@@ -21,13 +22,18 @@ export const ACCOUNTS: Record<Exclude<Acct, "FUNDING">, { name: string; code: st
 const TRACKING = { name: "SOL wallet", options: ["DCA", "SPOT", "PERPS", "USDC", "CUSTODIAL", "STOCKS"] };
 const gbp = (pence: number) => (pence / 100).toFixed(2);
 
+/** The first lines the export prints. */
+export function screenHeader(commit: boolean, events: number, journals: number): string[] {
+  return [INDIVIDUALS_NOTICE, `Mode: ${commit ? "COMMIT (DRAFT journals only)" : "DRY RUN (reads Xero, writes nothing)"}   events ${events} -> journals ${journals}`];
+}
+
 async function main(): Promise<number> {
   const commit = process.argv.includes("--commit");
   const ro = new DatabaseSync(DB_FILE, { readOnly: true });
   const pool = runPool(ro);
   ro.close();
   const journals = buildEventJournals(pool.events, pool.rows);
-  console.log(`Mode: ${commit ? "COMMIT (DRAFT journals only)" : "DRY RUN (reads Xero, writes nothing)"}   events ${pool.events.length} -> journals ${journals.length}`);
+  for (const l of screenHeader(commit, pool.events.length, journals.length)) console.log(l);
   if (pool.warnings.length) for (const w of pool.warnings) console.log(`  warning: ${w}`);
   for (const c of pool.check) console.log(`  pool vs holdings ${c.token}: ${c.ok ? "OK" : `MISMATCH diff ${c.diff}`}`);
   if (pool.errors.length) for (const e of pool.errors) console.log(`  ERROR: ${e}`);

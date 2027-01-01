@@ -7,6 +7,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { classify, type Context } from "./ledger/classify.js";
+import { INDIVIDUALS_NOTICE } from "./notice.js";
 import { DATA_DIR, DB_FILE, loadCounterparties, loadWallets, MINTS, NATIVE_SOL, ownWallets, USDC_MINT, WSOL_MINT } from "./ledger/config.js";
 import { Ledger, units, type ManualEntry } from "./ledger/db.js";
 import { extract } from "./ledger/extract.js";
@@ -142,7 +143,7 @@ function summary(newTxs: { sig: string; wallet: string }[], rec: RecRow[], val: 
   const recPass = rec.every((r) => r.pass);
   const total = perWallet.reduce((s, r) => s + r.n, 0);
 
-  const md = [
+  const md = [`> ${INDIVIDUALS_NOTICE}`, "",
     `# SOL ledger — ${now.toISOString().replace("T", " ").slice(0, 16)} UTC`,
     "",
     `- New transactions this run: **${newTxs.length}**. Stored (per wallet): ${labels.map((l) => `${l} ${perWallet.find((p) => p.label === l)?.n ?? 0}`).join(", ")} (total ${total}).`,
@@ -175,7 +176,7 @@ function summary(newTxs: { sig: string; wallet: string }[], rec: RecRow[], val: 
   ].join("\n");
 
   const counts = [...byType].map(([t, c]) => `${t} ${Object.values(c).reduce((a, b) => a + b, 0)}`).join(", ");
-  const short = [
+  const short = [INDIVIDUALS_NOTICE,
     `SOL ledger ${now.toISOString().slice(0, 16).replace("T", " ")} UTC: ${newTxs.length} new tx, ${total} stored.`,
     `Reconciliation ${recPass ? "PASS" : "FAIL"} (${rec.filter((r) => r.pass).length}/${rec.length}).${recPass ? "" : " Mismatch: " + rec.filter((r) => !r.pass).map((r) => `${r.wallet} ${sym(r.mint)}`).join(", ")}`,
     `Types: ${counts}.`,

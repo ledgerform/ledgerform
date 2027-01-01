@@ -4,6 +4,7 @@
 //   balancing line      purchase from personal money -> Cr suspense (personal funds);
 //                       anything else -> realised gain (Cr) / loss (Dr) on the gain/loss account
 // Events that move nothing at cost (transfers, escrow, collateral, sub-penny fees) produce no journal.
+import { NARRATION_RULES } from "../notice.js";
 import { type MatchRow, type Token, TOKENS } from "../pool/cgt.js";
 import type { Event } from "../pool/events.js";
 
@@ -48,7 +49,7 @@ export function buildEventJournals(events: Event[], rows: MatchRow[]): EvJournal
     const rules = [...(rulesByEvent.get(e.id) ?? [])].join("/");
     const sig = e.signature ? ` tx ${e.signature.slice(0, 8)}…${e.signature.slice(-6)}` : "";
     out.push({ ref, date: e.date, eventId: e.id, kind: e.kind, wallet: e.wallet, lines, gainPence: funded ? 0 : -bal,
-      narration: `${ref} ${e.kind} ${e.wallet}${sig}. ${e.note}.${rules ? ` CGT matched: ${rules}, gain/loss £${gain.toFixed(2)}.` : ""} UK pooling test, TEST ORG ONLY.`.slice(0, 500) });
+      narration: `${ref} ${NARRATION_RULES}. TEST ORG ONLY. ${e.kind} ${e.wallet}${sig}. ${e.note}.${rules ? ` CGT matched: ${rules}, gain/loss £${gain.toFixed(2)}.` : ""}`.slice(0, 500) });
   }
   return out;
 }
@@ -92,5 +93,5 @@ export function adjustmentJournal(date: string, remaining: Map<string, number>, 
   if (lines.reduce((s, l) => s + l.pence, 0) !== 0) throw new Error("internal: correction does not balance");
   const ref = `[SOLX-ADJ-${date.replace(/-/g, "")}]`;
   return { ref, date, eventId: ref, kind: "correction", wallet: "MIXED", lines, gainPence: 0,
-    narration: `${ref} Correction of ${refs.join(", ")}: ${reason}. UK pooling test, TEST ORG ONLY.`.slice(0, 500) };
+    narration: `${ref} ${NARRATION_RULES}. TEST ORG ONLY. Correction of ${refs.join(", ")}: ${reason}.`.slice(0, 500) };
 }
