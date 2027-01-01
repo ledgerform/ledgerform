@@ -1,6 +1,7 @@
 // Read ledger.db into pooling inputs (read-only).
 import type { DatabaseSync } from "node:sqlite";
 import { INDIVIDUALS_NOTICE } from "../notice.js";
+import { quoteFor } from "../ledger/prices.js";
 import type { Token } from "./cgt.js";
 import type { ManualRow, PriceAt, TxRow } from "./events.js";
 
@@ -13,11 +14,19 @@ export function readTxs(db: DatabaseSync): TxRow[] {
     FROM transactions t JOIN wallets w ON w.address = t.wallet LEFT JOIN wallets p ON p.address = ${parentCol}
     JOIN classifications c ON c.signature = t.signature AND c.wallet = t.wallet
     ORDER BY t.block_time, t.signature`).all() as any[];
-  const legs = db.prepare("SELECT symbol, delta_raw, gbp_value FROM movements WHERE signature = ? AND wallet = ?");
+  // each leg's stored GBP value is used only if the candle behind it is within 10 minutes of the transaction
+  const legs = db.prepare(`SELECT m.symbol, m.delta_raw, m.gbp_value, p.ts AS p_ts, p.sol_gbp, p.usdc_gbp, p.source AS p_source
+    FROM movements m LEFT JOIN prices p ON p.ts = m.price_ts WHERE m.signature = ? AND m.wallet = ?`);
   return rows.map((r) => {
     if (r.owner !== "personal") throw new Error(`wallet ${r.label} is marked ${r.owner}: refused. ${INDIVIDUALS_NOTICE}`);
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const ls = (legs.all(r.signature, r.wallet) as any[]).map((l) => ({ symbol: l.symbol as string, deltaRaw: BigInt(l.delta_raw), gbp: l.gbp_value === null ? null : Number(l.gbp_value) }));
+    const ls = (legs.all(r.signature, r.wallet) as any[]).map((l) => {
+      const tok = l.symbol === "SOL" || l.symbol === "wSOL" ? "SOL" : l.symbol === "USDC" ? "USDC" : null;
+      const q = tok && l.p_ts != null ? quoteFor({ ts: l.p_ts, solUsd: null, solGbp: l.sol_gbp, usdcGbp: l.usdc_gbp, gbpUsd: null, source: l.p_source ?? "" }, tok, Number(r.block_time)) : null;
+      const ok = l.gbp_value !== null && q !== null;
+      return { symbol: l.symbol as string, deltaRaw: BigInt(l.delta_raw), gbp: ok ? Number(l.gbp_value) : null,
+        ...(q ? { priceSource: `${q.source} (${q.ageMin} min away)` } : {}) };
+    });
     return { signature: r.signature, wallet: r.wallet, label: r.label, type: r.type, blockTime: Number(r.block_time),
       feeLamports: Number(r.fee_lamports), walletPaidFee: r.fee_payer === r.wallet, legs: ls, escrowOf: r.parent ?? undefined };
   });
@@ -32,18 +41,20 @@ export function readManual(db: DatabaseSync): ManualRow[] {
   });
 }
 
-/** Nearest stored 1-minute Coinbase price within 10 minutes. */
+/** The stored price row nearest to `ts` (as before), used only if its candle is within 10 minutes of `ts`; the source
+ *  records the candle and how many minutes away it was. */
 export function priceLookup(db: DatabaseSync): PriceAt {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const ps = db.prepare("SELECT ts, sol_gbp, usdc_gbp FROM prices ORDER BY ts").all() as any[];
+  const ps = db.prepare("SELECT ts, sol_gbp, usdc_gbp, source FROM prices ORDER BY ts").all() as any[];
   return (token: Token, ts: number) => {
-    let best: { ts: number; v: number } | null = null;
+    if (token !== "SOL" && token !== "USDC") return null;
+    let best: { gbp: number; source: string; ageMin: number; d: number } | null = null;
     for (const p of ps) {
-      const v = token === "SOL" ? p.sol_gbp : p.usdc_gbp;
-      if (v == null) continue;
-      if (!best || Math.abs(p.ts - ts) < Math.abs(best.ts - ts)) best = { ts: p.ts, v };
+      const d = Math.abs(p.ts - ts);
+      if (d > 900 || (best && d >= best.d)) continue;
+      const q = quoteFor({ ts: p.ts, solUsd: null, solGbp: p.sol_gbp, usdcGbp: p.usdc_gbp, gbpUsd: null, source: p.source ?? "" }, token, ts);
+      if (q) best = { ...q, d };
     }
-    if (!best || Math.abs(best.ts - ts) > 600) return null;
-    return { gbp: Number(best.v), source: `coinbase ${token}-GBP 1m @${new Date(best.ts * 1000).toISOString().slice(0, 16)}Z` };
+    return best ? { gbp: best.gbp, source: `${best.source} (${best.ageMin} min away)` } : null;
   };
 }

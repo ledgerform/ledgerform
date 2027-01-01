@@ -44,7 +44,8 @@ Solana (public RPC, read-only)
   journal twice. If the demo company is reset, none of the references are there any more, so the next `--commit`
   writes every journal again as a new draft.
 - **Changed check.** A dry run compares every journal already in Xero with the current build and reports
-  differences. `--commit --adjust "reason"` adds one dated correcting draft instead of editing anything.
+  differences. `--commit --adjust "reason"` adds one dated correcting draft instead of editing anything; it is refused
+  while any event is held, and never reverses part of an earlier correction.
 - **Individuals only.** Each wallet and manual entry has an owner. Only `personal` is accepted; anything marked
   `business:<entity>` stops the pooling with an error that says why.
 - **Your secrets stay outside the repo.** Xero credentials and tokens live in `~/.ledgerform/` (mode 600).
@@ -91,10 +92,17 @@ Holdings are carried at pooled cost per token, so the holdings accounts equal th
 is treated as disposed of for the market value of everything received back, less the network fee, and the tokens
 received are acquired at market value. Collateral withdrawals return the token. *v1 assumption, for adviser review.*
 
-**GBP values.** Each coin in a swap or close is valued from the GBP value stored with that movement, or else from
-the stored Coinbase 1-minute price nearest to it, if that is within 10 minutes. If neither exists, that coin is
-valued at **£0**, with no error or warning: check the `price_source` column of the CSV. A manual exchange fee with no
-price within 10 minutes is left out of the pool, with a warning.
+**GBP values.** Each coin in a swap or close is valued from the GBP value stored with that movement, used only if the
+Coinbase 1-minute candle behind it is within 10 minutes of the transaction, or else from the stored price nearest to
+it, if that is within 10 minutes. Missing prices are fetched again on each ledger run (within a time limit).
+
+**Held, not guessed.** If any part of a swap, DCA fill or perps close cannot be valued (a coin the engine does not
+pool, or no price within 10 minutes), nothing is booked for it: it is an **error**, the event is marked "incomplete:
+needs review", and no Xero journal is written for it, for any later event in the same coin, or for disposals of that
+coin on the same day or in the 30 days before. Totals that depend on a held event are marked **PROVISIONAL** in the
+report, the CSV (a status column) and the export, with the reason. A manual exchange fee or a network fee that cannot
+be valued is held the same way. POL is never given a market price: record its GBP value on the manual entry. A real
+value of zero (a liquidation, where nothing comes back) is not incomplete.
 
 **Checks that stop a run passing quietly:** a close with no matched collateral (a partial close, a missing open, an
 unsupported pattern) and any token movement the engine does not pool are reported as **errors**. Every run also
@@ -141,8 +149,8 @@ network access or Xero connection is needed. Covered:
   disposals and an incidental cost of the swap or close they belong to. Both need adviser confirmation.
 - Partial closes are not yet disposed of in proportion: the first close disposes of all collateral and a later close
   in the same position is reported as an error.
-- GBP prices come from Coinbase 1-minute candles. A coin in a swap or close with no stored value and no price within
-  10 minutes is valued at £0 without a warning (see GBP values above).
+- GBP prices come from Coinbase 1-minute candles. A price more than 10 minutes from the transaction is never used:
+  the event is held for review instead (see Held, not guessed above).
 - UK rules for individuals only. Companies match differently: same day, then acquisitions in the nine days before a
   disposal, then the pool (HMRC CRYPTO41350). Ledgerform applies only the rules for individuals (CRYPTO22200);
   wallets marked as a business are refused.

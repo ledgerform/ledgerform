@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 import { DB_FILE, runPool } from "./pool.js";
 import { INDIVIDUALS_NOTICE } from "./notice.js";
 import { checkOrg, getToken, loadEnv, validation, XeroClient } from "./xero/client.js";
-import { type Acct, adjustmentJournal, buildEventJournals, type DemoLine, diffJournal, type DiffRow, type EvJournal, remainingCorrection } from "./xero/event-journals.js";
+import { type Acct, type AdjInXero, buildEventJournals, type DemoLine, diffJournal, type DiffRow, type EvJournal, planXero, reportLines, xeroHeld } from "./xero/event-journals.js";
 
 // The ONLY organisations this tool may write to. Keep it to Xero demo/test organisations.
 export const ALLOW = [{ name: "Demo Company (UK)", demo: true }] as const;
@@ -53,14 +53,19 @@ async function main(): Promise<number> {
   console.log(`Org: ${org.Name} (IsDemoCompany=${org.IsDemoCompany}) - on the allow list`);
 
   // existing [SOLX-…] journals
-  const existing = new Map<string, string>();
+  const existing = new Map<string, string>(), narration = new Map<string, string>();
   for (let page = 1; page < 50; page++) {
     const r = await xero.call("GET", `/ManualJournals?page=${page}`);
     if (r.status !== 200) { console.log(`ABORT: GET /ManualJournals HTTP ${r.status}`); return 2; }
     const mjs: { Narration?: string; ManualJournalID: string; Status: string }[] = r.data.ManualJournals ?? [];
-    for (const m of mjs) { const ref = m.Narration?.match(/^\[SOLX-[^\]]+\]/)?.[0]; if (ref && m.Status !== "DELETED" && m.Status !== "VOIDED") existing.set(ref, m.ManualJournalID); }
+    for (const m of mjs) {
+      const ref = m.Narration?.match(/^\[SOLX-[^\]]+\]/)?.[0];
+      if (ref && m.Status !== "DELETED" && m.Status !== "VOIDED") { existing.set(ref, m.ManualJournalID); narration.set(ref, m.Narration ?? ""); }
+    }
     if (mjs.length < 100) break;
   }
+  // held events: no new journal, and one already in Xero is listed for review - never changed, never skipped silently
+  const held = xeroHeld(pool.events, new Set(existing.keys()));
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const accounts: any[] = (await xero.call("GET", "/Accounts")).data?.Accounts ?? [];
   const code: Partial<Record<Acct, string>> = {};
@@ -86,7 +91,7 @@ async function main(): Promise<number> {
 
   // "changed" check: existing journals vs the current build, per account + tracking option
   const changed: { ref: string; rows: DiffRow[] }[] = [];
-  let remaining = new Map<string, number>();
+  const adj: AdjInXero[] = [];
   const haveCodes = (["SOL_HOLD", "USDC_HOLD", "GAINLOSS", "FUNDING"] as Acct[]).every((a) => code[a]);
   if (haveCodes) {
     const demoLines = async (id: string): Promise<DemoLine[]> => {
@@ -100,22 +105,26 @@ async function main(): Promise<number> {
       const rows = diffJournal(j, await demoLines(id), code as Record<Acct, string>);
       if (rows.length) changed.push({ ref: j.ref, rows });
     }
-    const adjLines: DemoLine[] = [];
-    for (const [ref, id] of existing) if (ref.startsWith("[SOLX-ADJ-")) adjLines.push(...await demoLines(id));
-    remaining = remainingCorrection(changed.flatMap((c) => c.rows), adjLines, code as Record<Acct, string>);
+    for (const [ref, id] of existing) if (ref.startsWith("[SOLX-ADJ-")) adj.push({ ref, narration: narration.get(ref) ?? "", lines: await demoLines(id) });
     for (const c of changed) console.log(`CHANGED ${c.ref}: ${c.rows.map((r) => `${code[r.acct]}/${r.option} Demo ${gbp(r.have)} -> build ${gbp(r.want)}`).join("; ")}`);
-    console.log(`Changed check: ${changed.length} journal(s) differ; net correction still needed: ${remaining.size ? [...remaining].map(([k, v]) => `${k} ${gbp(v)}`).join(", ") : "none (covered)"}`);
   }
+  const adjusting = commit && process.argv.includes("--adjust");
+  const reasonArg = process.argv[process.argv.indexOf("--adjust") + 1] ?? "";
+  const plan = planXero({ journals, existingRefs: new Set(existing.keys()), changed, adj, held, codes: code as Record<Acct, string>, adjust: adjusting,
+    today: new Date().toLocaleDateString("en-CA", { timeZone: "Europe/London" }),
+    reason: reasonArg.startsWith("--") || !reasonArg ? "amounts changed after posting" : reasonArg });
+  for (const l of reportLines({ plan, held, provisional: pool.provisional, haveCodes })) console.log(l);
   if (!commit) { console.log("Dry run only. Re-run with --commit to create DRAFT journals."); return 0; }
   let skippedExisting = journals.length - todo.length;
-  if (process.argv.includes("--adjust")) {
-    const today = new Date().toLocaleDateString("en-CA", { timeZone: "Europe/London" });
-    const reason = process.argv[process.argv.indexOf("--adjust") + 1] ?? "";
-    const adj = adjustmentJournal(today, remaining, changed.map((c) => c.ref), reason.startsWith("--") || !reason ? "amounts changed after posting" : reason);
-    if (!adj) { console.log("No correction needed."); return 0; }
-    if (existing.has(adj.ref)) { console.log(`ABORT: ${adj.ref} already exists; not creating a second correction today.`); return 1; }
-    skippedExisting = journals.length; todo.length = 0; todo.push(adj);
-    console.log(`Correction: ${adj.ref} ${adj.lines.map((l) => `${code[l.acct]}/${l.option} ${gbp(l.pence)}`).join(", ")}`);
+  if (adjusting) {
+    // refused (anything held / incomplete / IN XERO, NOW HELD, or it would reverse an existing ADJ): nothing is written
+    if (!haveCodes) { console.log("REFUSED: --adjust without the accounts in Xero; nothing written."); return 1; }
+    if (plan.refusal) { console.log(plan.refusal); return 1; }
+    const adjJ = plan.correction;
+    if (!adjJ) { console.log("No correction needed."); return 0; }
+    if (existing.has(adjJ.ref)) { console.log(`ABORT: ${adjJ.ref} already exists; not creating a second correction today.`); return 1; }
+    skippedExisting = journals.length; todo.length = 0; todo.push(adjJ);
+    console.log(`Correction: ${adjJ.ref} ${adjJ.lines.map((l) => `${code[l.acct]}/${l.option} ${gbp(l.pence)}`).join(", ")}`);
   }
 
   for (const k of ["SOL_HOLD", "USDC_HOLD", "POL_HOLD", "GAINLOSS"] as const) {

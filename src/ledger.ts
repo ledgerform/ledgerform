@@ -12,6 +12,7 @@ import { DATA_DIR, DB_FILE, loadCounterparties, loadWallets, MINTS, NATIVE_SOL, 
 import { Ledger, units, type ManualEntry } from "./ledger/db.js";
 import { extract } from "./ledger/extract.js";
 import { pricesAt } from "./ledger/prices.js";
+import { type Valuation, valuationLine, valueMovements } from "./ledger/valuation.js";
 import { getBalance, getTokenBalances, getTransaction, newSignatures, rpcCalls } from "./ledger/solana.js";
 
 const args = process.argv.slice(2);
@@ -86,21 +87,8 @@ function reclassify(): number {
   return rows.length;
 }
 
-async function value(): Promise<{ valued: number; missing: number }> {
-  let valued = 0, missing = 0;
-  const rows = ledger.db.prepare(`SELECT m.signature, m.wallet, m.mint, m.delta_raw, m.decimals, t.block_time FROM movements m
-    JOIN transactions t USING (signature, wallet) WHERE m.price_ts IS NULL`).all() as
-    { signature: string; wallet: string; mint: string; delta_raw: string; decimals: number | null; block_time: number }[];
-  for (const r of rows) {
-    let p = ledger.priceAt(r.block_time);
-    if (!p) { p = await pricesAt(r.block_time); ledger.savePrice(p); }
-    const rate = r.mint === NATIVE_SOL || r.mint === WSOL_MINT ? p.solGbp : r.mint === USDC_MINT ? p.usdcGbp : null;
-    const gbp = rate !== null && r.decimals !== null ? Math.round((Number(r.delta_raw) / 10 ** r.decimals) * rate * 100) / 100 : null;
-    ledger.setValue(r.signature, r.wallet, r.mint, gbp, p.ts);
-    if (gbp === null) missing++; else valued++;
-  }
-  return { valued, missing };
-}
+/** Values movements, retrying every missing price within the run's time limit (ledger/valuation.ts). */
+const value = () => valueMovements(ledger, (ts, until) => pricesAt(ts, until));
 
 interface RecRow { wallet: string; mint: string; chain: bigint; ledger: bigint; pass: boolean }
 
@@ -124,7 +112,7 @@ async function reconcile(): Promise<RecRow[]> {
 const sym = (m: string) => MINTS[m]?.symbol ?? `${m.slice(0, 6)}…`;
 const fmt = (m: string, raw: bigint) => units(raw, MINTS[m]?.decimals);
 
-function summary(newTxs: { sig: string; wallet: string }[], rec: RecRow[], val: { valued: number; missing: number }, now: Date) {
+function summary(newTxs: { sig: string; wallet: string }[], rec: RecRow[], val: Valuation, now: Date) {
   const types = ledger.db.prepare(`SELECT c.type, w.label, COUNT(*) n FROM classifications c JOIN wallets w ON w.address = c.wallet
     GROUP BY c.type, w.label ORDER BY c.type`).all() as { type: string; label: string; n: number }[];
   const labels = [...new Set(Object.values(own))].sort();
@@ -149,7 +137,7 @@ function summary(newTxs: { sig: string; wallet: string }[], rec: RecRow[], val: 
     `- New transactions this run: **${newTxs.length}**. Stored (per wallet): ${labels.map((l) => `${l} ${perWallet.find((p) => p.label === l)?.n ?? 0}`).join(", ")} (total ${total}).`,
     `- Reconciliation to chain: **${recPass ? "PASS" : "FAIL"}** (${rec.filter((r) => r.pass).length}/${rec.length} wallet/mint balances agree exactly).`,
     `- Unknowns open: **${unknowns.length}** (${newUnknowns.length} new this run).`,
-    `- GBP valuation: ${val.valued} movement(s) valued this run, ${val.missing} without a GBP price.`,
+    `- GBP valuation: ${val.valued} movement(s) valued this run. ${valuationLine(val)}`,
     `- Exchange deposits not yet linked to a purchase lot: **${unlinked}**.`,
     "",
     "## Classification (all stored transactions, per wallet)",
@@ -181,6 +169,7 @@ function summary(newTxs: { sig: string; wallet: string }[], rec: RecRow[], val: 
     `Reconciliation ${recPass ? "PASS" : "FAIL"} (${rec.filter((r) => r.pass).length}/${rec.length}).${recPass ? "" : " Mismatch: " + rec.filter((r) => !r.pass).map((r) => `${r.wallet} ${sym(r.mint)}`).join(", ")}`,
     `Types: ${counts}.`,
     `Unknowns: ${unknowns.length}${newUnknowns.length ? ` (${newUnknowns.length} new)` : ""}. Unlinked exchange deposits: ${unlinked}.`,
+    valuationLine(val),
   ].join("\n");
   return { md, short, recPass };
 }

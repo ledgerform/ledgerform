@@ -16,7 +16,7 @@ import { Ledger } from "./ledger/db.js";
 import { SPOT } from "./testkit.js";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const empty = { events: [], rows: [], pools: [], warnings: [], errors: [], check: [], stockPerps: [], pnl: { crypto: new Map(), stocks: new Map() } };
+const empty = { events: [], rows: [], pools: [], warnings: [], errors: [], check: [], stockPerps: [], pnl: { crypto: new Map(), stocks: new Map() }, held: new Map(), provisional: null };
 
 const COMPANIES = "Companies match differently: same day, then acquisitions in the nine days before a disposal, then the pool (HMRC CRYPTO41350). Ledgerform applies only the rules for individuals (CRYPTO22200).";
 

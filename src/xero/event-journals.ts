@@ -5,8 +5,10 @@
 //                       anything else -> realised gain (Cr) / loss (Dr) on the gain/loss account
 // Events that move nothing at cost (transfers, escrow, collateral, sub-penny fees) produce no journal.
 import { NARRATION_RULES } from "../notice.js";
+// Incomplete events, and the events held with them (pool/held.ts), produce no journal until resolved.
 import { type MatchRow, type Token, TOKENS } from "../pool/cgt.js";
 import type { Event } from "../pool/events.js";
+import { heldEvents } from "../pool/held.js";
 
 export type Acct = "SOL_HOLD" | "USDC_HOLD" | "POL_HOLD" | "GAINLOSS" | "FUNDING";
 export interface EvLine { pence: number; acct: Acct; description: string; option: string }
@@ -19,6 +21,71 @@ export function refForEvent(e: Event): string {
   return e.signature ? `[SOLX-${e.signature.slice(0, 12)}]` : `[SOLX-${e.id.replace(/^M-/, "M-").slice(0, 40)}]`;
 }
 
+export { heldEvents };
+
+/** Every held event with its Xero reference. A held event whose journal is ALREADY in Xero is listed
+ *  "IN XERO, NOW HELD: needs review": it is never changed or corrected automatically (held events are not in the build,
+ *  so the changed check and any correction skip them) and is never skipped silently. */
+export function xeroHeld(events: Event[], existingRefs: Set<string>): { ref: string; eventId: string; why: string; status: string }[] {
+  const held = heldEvents(events);
+  return events.filter((e) => held.has(e.id)).map((e) => {
+    const ref = refForEvent(e);
+    return { ref, eventId: e.id, why: held.get(e.id)!, status: existingRefs.has(ref) ? "IN XERO, NOW HELD: needs review" : "HELD" };
+  });
+}
+
+export interface AdjInXero { ref: string; narration: string; lines: DemoLine[] }
+export interface XeroPlan {
+  todo: EvJournal[]; correction: EvJournal | null; refusal: string | null; remaining: Map<string, number>;
+  /** one line for the changed check; never "none" while a net correction is shown */
+  line: string; parked: string[];
+}
+
+/** What a run would write, and the changed check (pure). Rules:
+ *  - held events are not in `journals`; one already in Xero is listed IN XERO, NOW HELD and never changed;
+ *  - an existing [SOLX-ADJ-…] that covers a journal not in the build (held) is PARKED: left out of the net, never reversed;
+ *  - --adjust is REFUSED while anything is held, incomplete or IN XERO, NOW HELD, and whenever the correction would
+ *    reverse (or go beyond undoing) part of an existing ADJ; refused = nothing at all is written. */
+export function planXero(i: { journals: EvJournal[]; existingRefs: Set<string>; changed: { ref: string; rows: DiffRow[] }[]; adj: AdjInXero[];
+  held: { ref: string; eventId: string; why: string; status: string }[]; codes: Record<Acct, string>; adjust: boolean; today: string; reason: string }): XeroPlan {
+  const buildRefs = new Set(i.journals.map((j) => j.ref));
+  const covers = (a: AdjInXero) => [...a.narration.matchAll(/\[SOLX-(?!ADJ-)[^\]]+\]/g)].map((m) => m[0]);
+  const parked = i.adj.filter((a) => covers(a).some((r) => !buildRefs.has(r))).map((a) => a.ref);
+  const live = i.adj.filter((a) => !parked.includes(a.ref));
+  const diffs = i.changed.flatMap((c) => c.rows);
+  const remaining = remainingCorrection(diffs, live.flatMap((a) => a.lines), i.codes);
+  // a correction may only close what the current build differs by: never flip or exceed it (that would reverse an ADJ)
+  const net = new Map<string, number>();
+  for (const d of diffs) net.set(`${d.acct}|${d.option}`, (net.get(`${d.acct}|${d.option}`) ?? 0) + (d.want - d.have));
+  const reverses = [...remaining].filter(([k, v]) => { const n = net.get(k) ?? 0; return Math.sign(v) !== Math.sign(n) || Math.abs(v) > Math.abs(n); }).map(([k]) => k);
+  const g = (pence: number) => (pence / 100).toFixed(2);
+  const inXero = i.held.filter((h) => h.status !== "HELD"), incomplete = i.held.filter((h) => h.why.startsWith("incomplete"));
+  const parts: string[] = [];
+  if (inXero.length) parts.push(`not complete: ${inXero.length} journal(s) IN XERO, NOW HELD: needs review (${inXero.map((h) => h.ref).join(", ")})`);
+  if (parked.length) parts.push(`${parked.join(", ")} parked (covers a held journal; not reversed)`);
+  if (reverses.length) parts.push(`net correction ${[...remaining].map(([k, v]) => `${k} ${g(v)}`).join(", ")} would reverse part of ${live.map((a) => a.ref).join(", ") || "an existing correction"}: needs review`);
+  else if (remaining.size) parts.push(`${i.changed.length} journal(s) differ; net correction still needed: ${[...remaining].map(([k, v]) => `${k} ${g(v)}`).join(", ")}`);
+  else if (i.changed.length) parts.push(`${i.changed.length} journal(s) differ; net covered by ${live.map((a) => a.ref).join(", ") || "existing corrections"}`);
+  else if (!parts.length) parts.push("none changed");
+  const line = `Changed check: ${parts.join("; ")}`;
+  let refusal: string | null = null;
+  if (i.adjust && i.held.length) refusal = `REFUSED: --adjust while ${i.held.length} event(s) held (${incomplete.length} incomplete, ${inXero.length} IN XERO, NOW HELD: needs review). Resolve them first; nothing written.`;
+  else if (i.adjust && reverses.length) refusal = `REFUSED: --adjust (correction) would reverse part of ${live.map((a) => a.ref).join(", ")} (${reverses.join(", ")}): needs review; nothing written.`;
+  const correction = i.adjust && !refusal ? adjustmentJournal(i.today, remaining, i.changed.map((c) => c.ref), i.reason) : null;
+  const todo = i.adjust ? (correction ? [correction] : []) : i.journals.filter((j) => !i.existingRefs.has(j.ref));
+  return { todo, correction, refusal, remaining: reverses.length || refusal ? new Map() : remaining, line, parked };
+}
+
+/** The status lines the dry run prints (and dryrun-notify.ts reads): one per held event, the PROVISIONAL reason, and the
+ *  changed check. Pure, so the notifier's tests use exactly these lines. */
+export function reportLines(i: { plan: XeroPlan; held: { ref: string; eventId: string; why: string; status: string }[]; provisional: string | null; haveCodes: boolean }): string[] {
+  return [
+    ...i.held.map((h) => `  ${h.status}: ${h.ref} (${h.eventId}): ${h.why}`),
+    ...(i.provisional ? [`  PROVISIONAL: ${i.provisional}`] : []),
+    i.haveCodes ? i.plan.line : "Changed check: not run (accounts missing in Xero).",
+  ];
+}
+
 export function buildEventJournals(events: Event[], rows: MatchRow[]): EvJournal[] {
   const costByDisp = new Map<string, number>(), gainByEvent = new Map<string, number>(), rulesByEvent = new Map<string, Set<string>>();
   for (const r of rows) {
@@ -27,7 +94,9 @@ export function buildEventJournals(events: Event[], rows: MatchRow[]): EvJournal
     (rulesByEvent.get(r.eventId) ?? rulesByEvent.set(r.eventId, new Set()).get(r.eventId)!).add(r.rule);
   }
   const out: EvJournal[] = [];
+  const held = heldEvents(events);
   for (const e of events) {
+    if (held.has(e.id)) continue;
     const opt = e.wallet;
     const lines: EvLine[] = [];
     const desc = (t: Token, side: string) => `${side} ${t} at ${side === "Acquired" ? "cost" : "pooled cost"} (${e.kind})`;

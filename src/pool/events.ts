@@ -14,13 +14,20 @@
 //  - DCA order escrows are synced as sub-accounts: each fill INSIDE the escrow is a dated disposal of the input and
 //    acquisition of the output (output kept in the escrow, or delivered to the wallet in the same transaction);
 //    funding the escrow and withdrawing from it are own-account transfers (no event, nothing counted twice).
+//  - incomplete valuation: if any part of a swap, DCA fill or perps close cannot be valued (a token that is not pooled
+//    moved, or no price within 10 minutes of the transaction), NOTHING is booked for it (no gain or loss, no acquisition),
+//    an ERROR is raised and the event is marked "incomplete: needs review". A real value of zero (a liquidation: nothing
+//    comes back) is not incomplete. A token that only passes through a swap and nets to zero is not a part of it.
+//    Xero holds back that event's journal and every later one in the same token (xero/event-journals.ts heldEvents).
 //  - manual acquisition (exchange or other off-chain purchase): acquisition at its recorded GBP cost. Manual "other" negative amounts
-//    (exchange withdrawal fees paid in the token): disposal at market value.
+//    (exchange withdrawal fees paid in the token): disposal at market value; no price within 10 minutes -> incomplete.
+//    POL is never given a market price (not the USDC price): its GBP value is recorded on the entry, else incomplete.
+//  - network fee paid by the wallet that cannot be valued: the event is incomplete, whatever its type.
 import { type Acq, type Disp, type Token, TOKENS } from "./cgt.js";
 
 export interface TxRow {
   signature: string; wallet: string; label: string; type: string; blockTime: number; feeLamports: number; walletPaidFee: boolean;
-  legs: { symbol: string; deltaRaw: bigint; gbp: number | null }[];
+  legs: { symbol: string; deltaRaw: bigint; gbp: number | null; priceSource?: string }[];
   /** Set for rows of an escrow sub-account (e.g. a DCA order escrow): the owning wallet's address. */
   escrowOf?: string;
 }
@@ -28,6 +35,8 @@ export interface ManualRow { id: string; kind: string; ts: number; asset: string
 export interface Event {
   id: string; ts: number; date: string; wallet: string; kind: string; signature?: string; note: string; priceSource: string;
   acqs: Acq[]; disps: Disp[];
+  /** Set when part of the event could not be valued: nothing was booked for it. tokens = every token it moved. */
+  incomplete?: { reason: string; tokens: string[] };
 }
 export type PriceAt = (token: Token, ts: number) => { gbp: number; source: string } | null;
 
@@ -62,7 +71,7 @@ export function buildEvents(txs: TxRow[], manual: ManualRow[], priceAt: PriceAt,
     for (const l of legs) {
       const lt = tokenOf(l.symbol);
       if (lt === t && l.gbp !== null && l.deltaRaw !== 0n && Math.abs(l.gbp) >= 0.01)
-        return { gbp: Math.abs(l.gbp) / Math.abs(units(t, Number(l.deltaRaw))), source: "ledger movement value (Coinbase 1m)" };
+        return { gbp: Math.abs(l.gbp) / Math.abs(units(t, Number(l.deltaRaw))), source: l.priceSource ?? "ledger movement value" };
     }
     return priceAt(t, ts);
   };
@@ -118,11 +127,22 @@ export function buildEvents(txs: TxRow[], manual: ManualRow[], priceAt: PriceAt,
         ev.priceSource = "recorded proceeds";
         bump(custodial, t, raw);
       } else if (raw < 0) {
-        const p = priceAt(t, m.ts);
-        if (!p) { warnings.push(`manual ${m.id}: no GBP price at ${new Date(m.ts * 1000).toISOString()}`); continue; }
+        // an exchange fee paid in the token: disposal at market value. POL has no market price source here (never the
+        // USDC price): its GBP value must be recorded on the entry (kind "disposal" with consideration_gbp).
+        const p = t === "POL" ? null : priceAt(t, m.ts);
+        ev.kind = "exchange_fee";
+        if (!p) {
+          const reason = t === "POL" ? "POL has no market price source: record its GBP value on the manual entry (kind disposal, consideration_gbp)"
+            : `no GBP price within 10 minutes for ${t} (exchange fee)`;
+          ev.incomplete = { reason, tokens: [t] };
+          ev.note = `incomplete: needs review - ${reason}; no gain or loss booked`;
+          errors.push(`manual ${m.id}: exchange_fee incomplete: needs review - ${reason}; no gain or loss booked`);
+          bump(custodial, t, raw);
+          events.push(ev);
+          continue;
+        }
         ev.priceSource = p.source;
         ev.disps.push({ id: `${ev.id}:d`, eventId: ev.id, token: t, ts: m.ts, date: ev.date, qty: -raw, proceeds: units(t, -raw) * p.gbp });
-        ev.kind = "exchange_fee";
         bump(custodial, t, raw);
       } else continue;
       events.push(ev);
@@ -146,14 +166,27 @@ export function buildEvents(txs: TxRow[], manual: ManualRow[], priceAt: PriceAt,
     if (fee) delta.set("SOL", (delta.get("SOL") ?? 0) + fee);
     const solP = unitPrice("SOL", tx.blockTime, tx.legs);
     const feeGbp = fee && solP ? units("SOL", fee) * solP.gbp : 0;
-    if (fee && !solP) warnings.push(`${tx.signature.slice(0, 8)}: no SOL price for the fee`);
     if (solP) ev.priceSource = solP.source;
 
-    const received = (): { t: Token; raw: number; gbp: number }[] => {
+    // tokens that moved but are not pooled (a token that nets to zero inside the transaction has not moved)
+    const unpooled = [...new Set(tx.legs.filter((l) => !tokenOf(l.symbol) && l.deltaRaw !== 0n).map((l) => l.symbol))];
+    /** Part of this event cannot be valued: book nothing for it, raise an ERROR and mark it for review. */
+    const markIncomplete = (reason: string, more: string[] = []) => {
+      const tokens = [...new Set([...[...delta].filter(([, r]) => r !== 0).map(([t]) => t as string), ...unpooled, ...more, ...(fee ? ["SOL"] : [])])];
+      ev.incomplete = { reason, tokens };
+      ev.acqs = []; ev.disps = [];
+      ev.note = `incomplete: needs review - ${reason}; no gain or loss booked`;
+      errors.push(`${tx.signature.slice(0, 8)} ${tx.label}: ${tx.type} incomplete: needs review - ${reason}; no gain or loss booked`);
+    };
+    const priceProblem = (missing: string[]) =>
+      unpooled.length ? `${unpooled.join(", ")} moved but is not pooled`
+        : missing.length ? `no GBP price within 10 minutes for ${[...new Set(missing)].join(", ")}` : null;
+
+    const received = (missing: string[]): { t: Token; raw: number; gbp: number }[] => {
       const out: { t: Token; raw: number; gbp: number }[] = [];
       for (const [t, raw] of delta) if (raw > 0) {
         const p = unitPrice(t, tx.blockTime, tx.legs);
-        if (!p) { warnings.push(`${tx.signature.slice(0, 8)}: no ${t} price`); continue; }
+        if (!p) { missing.push(t); continue; }
         out.push({ t, raw, gbp: units(t, raw) * p.gbp });
       }
       return out;
@@ -169,13 +202,23 @@ export function buildEvents(txs: TxRow[], manual: ManualRow[], priceAt: PriceAt,
       for (const pr of parentBySig.get(tx.signature) ?? []) if (pr.wallet === tx.escrowOf) {
         for (const l of pr.legs) { const t = tokenOf(l.symbol); if (t && l.deltaRaw > 0n) { recv.set(t, (recv.get(t) ?? 0) + Number(l.deltaRaw)); allLegs.push(l); } }
       }
-      const rec: { t: Token; raw: number; gbp: number }[] = [];
+      const rec: { t: Token; raw: number; gbp: number }[] = [], missing: string[] = [];
       for (const [t, raw] of recv) {
         const p = unitPrice(t, tx.blockTime, allLegs);
-        if (!p) { errors.push(`${tx.signature.slice(0, 8)}: no ${t} price for an escrow fill`); continue; }
+        if (!p) { missing.push(t); continue; }
         rec.push({ t, raw, gbp: units(t, raw) * p.gbp });
       }
-      const given = [...delta].filter(([, raw]) => raw < 0).map(([t, raw]) => ({ t, raw: -raw, mv: (unitPrice(t, tx.blockTime, allLegs)?.gbp ?? 0) * units(t, -raw) }));
+      const given = [...delta].filter(([, raw]) => raw < 0).map(([t, raw]) => {
+        const p = unitPrice(t, tx.blockTime, allLegs);
+        if (!p) missing.push(t);
+        return { t, raw: -raw, mv: (p?.gbp ?? 0) * units(t, -raw) };
+      });
+      if (fee && !solP) missing.push("SOL (network fee)");
+      const outUnpooled = (parentBySig.get(tx.signature) ?? []).filter((pr) => pr.wallet === tx.escrowOf)
+        .flatMap((pr) => pr.legs).filter((l) => !tokenOf(l.symbol) && l.deltaRaw > 0n).map((l) => l.symbol);
+      unpooled.push(...outUnpooled.filter((u) => !unpooled.includes(u)));
+      const problem = priceProblem(missing);
+      if (problem) { markIncomplete(problem, [...recv.keys()]); events.push(ev); continue; }
       if (!given.length || !rec.length) errors.push(`${tx.signature.slice(0, 8)} ${tx.label}: escrow fill without both an input and an output`);
       const totalRec = rec.reduce((s2, r) => s2 + r.gbp, 0), totalMv = given.reduce((s2, g) => s2 + g.mv, 0) || 1;
       given.forEach((g, k) => ev.disps.push({ id: `${ev.id}:d${k}`, eventId: ev.id, token: g.t, ts: tx.blockTime, date: ev.date, qty: g.raw, proceeds: totalRec * (g.mv / totalMv) }));
@@ -187,8 +230,16 @@ export function buildEvents(txs: TxRow[], manual: ManualRow[], priceAt: PriceAt,
 
     switch (tx.type) {
       case "swap": case "dca_fill": {
-        const rec = received();
-        const given = [...delta].filter(([, raw]) => raw < 0).map(([t, raw]) => ({ t, raw: -raw, mv: (unitPrice(t, tx.blockTime, tx.legs)?.gbp ?? 0) * units(t, -raw) }));
+        const missing: string[] = [];
+        const rec = received(missing);
+        const given = [...delta].filter(([, raw]) => raw < 0).map(([t, raw]) => {
+          const p = unitPrice(t, tx.blockTime, tx.legs);
+          if (!p) missing.push(t);
+          return { t, raw: -raw, mv: (p?.gbp ?? 0) * units(t, -raw) };
+        });
+        if (fee && !solP) missing.push("SOL (network fee)");
+        const problem = priceProblem(missing) ?? (given.length && !rec.length ? "nothing received that can be valued" : null);
+        if (problem) { markIncomplete(problem, []); break; }
         const totalRec = rec.reduce((s, r) => s + r.gbp, 0), totalMv = given.reduce((s, g) => s + g.mv, 0) || 1;
         given.forEach((g, i) => ev.disps.push({ id: `${ev.id}:d${i}`, eventId: ev.id, token: g.t, ts: tx.blockTime, date: ev.date, qty: g.raw,
           proceeds: (totalRec - feeGbp) * (g.mv / totalMv) }));
@@ -229,7 +280,10 @@ export function buildEvents(txs: TxRow[], manual: ManualRow[], priceAt: PriceAt,
         if (extra > 0) {
           const lc = lastClose.get(tx.wallet);
           const p = unitPrice("SOL", tx.blockTime, tx.legs);
-          if (lc && p) {                                     // rent refund belonging to the last closed position
+          if (lc?.incomplete) {                             // its close could not be valued: nothing booked on it either
+            ev.note = `rent refund ${units("SOL", extra)} SOL for ${lc.id}, which is incomplete: needs review; not booked`;
+            errors.push(`${tx.signature.slice(0, 8)} ${tx.label}: rent refund for an incomplete close (${lc.id}); not booked`);
+          } else if (lc && p) {                              // rent refund belonging to the last closed position
             const gbp = units("SOL", extra) * p.gbp;
             // spread over the close's main disposals by their proceeds (never by quantity: tokens have different units)
             const main = lc.disps.filter((d) => !d.id.endsWith(":fee"));
@@ -256,9 +310,18 @@ export function buildEvents(txs: TxRow[], manual: ManualRow[], priceAt: PriceAt,
         const posted = new Map([...c].filter(([, q]) => q > 0));
         if (!posted.size) errors.push(`${tx.signature.slice(0, 8)} ${tx.label}: stock-perp close with no matched collateral`);
         let postedGbp = 0, receivedGbp = 0, k = 0;
-        for (const t of new Set<Token>([...posted.keys(), ...[...delta].filter(([, r]) => r > 0).map(([t2]) => t2)])) {
-          const p = unitPrice(t, tx.blockTime, tx.legs);
-          if (!p) { errors.push(`${tx.signature.slice(0, 8)}: no ${t} price for a stock-perp close`); continue; }
+        const sTokens = new Set<Token>([...posted.keys(), ...[...delta].filter(([, r]) => r > 0).map(([t2]) => t2)]);
+        const sMissing: string[] = [...sTokens].filter((t) => !unitPrice(t, tx.blockTime, tx.legs));
+        if (fee && !solP) sMissing.push("SOL (network fee)");
+        const sProblem = priceProblem(sMissing);
+        if (sProblem) {
+          markIncomplete(sProblem, [...posted.keys()]);
+          collateral.set(tx.wallet, new Map());
+          lastClose.set(tx.wallet, ev);
+          break;
+        }
+        for (const t of sTokens) {
+          const p = unitPrice(t, tx.blockTime, tx.legs)!;
           const out = posted.get(t) ?? 0, back = Math.max(0, delta.get(t) ?? 0);
           postedGbp += units(t, out) * p.gbp; receivedGbp += units(t, back) * p.gbp;
           if (back > out) ev.acqs.push({ id: `${ev.id}:sa${k++}`, eventId: ev.id, token: t, ts: tx.blockTime, date: ev.date, qty: back - out, cost: units(t, back - out) * p.gbp });
@@ -280,11 +343,21 @@ export function buildEvents(txs: TxRow[], manual: ManualRow[], priceAt: PriceAt,
         const solIn = Math.max(0, delta.get("SOL") ?? 0);
         const settle = Math.min(requests.get(tx.wallet) ?? 0, solIn);
         if (settle > 0) { requests.set(tx.wallet, (requests.get(tx.wallet) ?? 0) - settle); delta.set("SOL", (delta.get("SOL") ?? 0) - settle); }
-        const rec = received();
+        const missing: string[] = [];
+        const rec = received(missing);
         const totalRec = rec.reduce((s, r) => s + r.gbp, 0);
         // proceeds split across the collateral tokens by their market value at the close
         const mv = posted.map(([t, q]) => ({ t, q, v: (unitPrice(t, tx.blockTime, tx.legs)?.gbp ?? NaN) * units(t, q) }));
-        if (mv.some((m) => Number.isNaN(m.v))) errors.push(`${tx.signature.slice(0, 8)}: no GBP price for a collateral token at close`);
+        for (const m of mv) if (Number.isNaN(m.v)) missing.push(`${m.t} (collateral)`);
+        if (fee && !solP) missing.push("SOL (network fee)");
+        // nothing coming back (a liquidation) is a real value of zero, not a missing one
+        const cProblem = priceProblem(missing);
+        if (cProblem) {
+          markIncomplete(cProblem, posted.map(([t]) => t));
+          collateral.set(tx.wallet, new Map());
+          lastClose.set(tx.wallet, ev);
+          break;
+        }
         const totalMv = mv.reduce((s, m) => s + (Number.isNaN(m.v) ? 0 : m.v), 0);
         mv.forEach((m, k) => ev.disps.push({ id: `${ev.id}:d${k}`, eventId: ev.id, token: m.t, ts: tx.blockTime, date: ev.date, qty: m.q,
           proceeds: (totalRec - feeGbp) * (totalMv > 0 && !Number.isNaN(m.v) ? m.v / totalMv : 1 / mv.length) }));
@@ -314,7 +387,9 @@ export function buildEvents(txs: TxRow[], manual: ManualRow[], priceAt: PriceAt,
       default:
         ev.note = `${tx.type} (not a disposal)`;
     }
-    if (fee && solP) ev.disps.push({ id: `${ev.id}:fee`, eventId: ev.id, token: "SOL", ts: tx.blockTime, date: ev.date, qty: fee, proceeds: feeGbp });
+    // a network fee that cannot be valued makes the event incomplete, whatever its type (swaps etc. did so above)
+    if (fee && !solP && !ev.incomplete) markIncomplete("no GBP price within 10 minutes for SOL (network fee)");
+    if (fee && solP && !ev.incomplete) ev.disps.push({ id: `${ev.id}:fee`, eventId: ev.id, token: "SOL", ts: tx.blockTime, date: ev.date, qty: fee, proceeds: feeGbp });
     events.push(ev);
   }
   // everything owned = wallet balances + custodial balances + amounts parked in positions / requests / DCA escrow

@@ -1,13 +1,25 @@
 // GBP prices at a given minute from public candle APIs, with fallbacks. The source used is recorded.
-//   SOL_GBP : Coinbase SOL-GBP 1m -> Kraken SOLGBP -> Coinbase SOL-USD / GBPUSD
-//   USDC_GBP: Coinbase USDC-GBP 1m -> Kraken USDCGBP -> 1 / GBPUSD
+//   SOL_GBP : Coinbase SOL-GBP 1m -> Kraken SOLGBP 1m -> Coinbase SOL-USD / Kraken GBPUSD 1m
+//   USDC_GBP: Coinbase USDC-GBP 1m -> Kraken USDCGBP 1m -> 1 / Kraken GBPUSD 1m
 //   SOL_USD : Coinbase SOL-USD 1m (informational)
+// A price is never used if any part of its candle is more than MAX_PRICE_AGE_MIN minutes from the transaction, so
+// Kraken hourly and daily candles are never used. A missing price says which kind it is:
+//   <KEY>=none(unreachable:…)   a source could not be reached (connection error, timeout, HTTP 429/5xx after retries):
+//                               a price may well exist; the next run asks again
+//   <KEY>=none(no_candle…)      every source answered and none had a candle within 10 minutes
+// Either way the pooling treats the event as incomplete, and the ledger run retries every missing price.
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 let lastCall = 0;
+/** Spacing between calls and the retry back-off (tests shorten them). */
+export const PRICE_FETCH = { gapMs: 350, retryMs: 1500 };
+/** Thrown when the run's price-retry time limit is reached before a call: recorded as "not tried", not "unreachable". */
+class TimeLimit extends Error {}
+let deadline = Infinity;
 
 async function getJson(url: string): Promise<unknown> {
   for (let attempt = 0; ; attempt++) {
-    const wait = lastCall + 350 - Date.now();
+    if (Date.now() >= deadline) throw new TimeLimit("time_limit");
+    const wait = lastCall + PRICE_FETCH.gapMs - Date.now();
     if (wait > 0) await sleep(wait);
     lastCall = Date.now();
     try {
@@ -16,17 +28,38 @@ async function getJson(url: string): Promise<unknown> {
       if (!res.ok) return null;
       return await res.json();
     } catch (e) {
-      if (attempt >= 3) throw e;
-      await sleep(1500 * (attempt + 1));
+      if (attempt >= 3 || e instanceof TimeLimit) throw e;
+      await sleep(PRICE_FETCH.retryMs * (attempt + 1));
     }
   }
 }
 
 interface Quote { price: number; source: string }
 
-/** Coinbase Exchange candles [time, low, high, open, close, volume]; close of the minute, else nearest within 15 min. */
+export const MAX_PRICE_AGE_MIN = 10;
+
+/** Minutes between a transaction and the FAR end of the candle(s) a source names ("<venue>:<pair>:<n>m@<start>");
+ *  for a derived price, the worst of its parts. null if the source names no candle (e.g. "none"). */
+export function candleAgeMin(source: string, ts: number): number | null {
+  let worst: number | null = null;
+  for (const [, iv, start] of source.matchAll(/(\d+)m@(\d+)/g)) {
+    const a = Number(start), b = a + Number(iv) * 60;
+    const d = Math.max(Math.abs(ts - a), Math.abs(ts - b)) / 60;
+    worst = Math.max(worst ?? 0, Math.round(d * 10) / 10);
+  }
+  return worst;
+}
+const fresh = (q: Quote | null, ts: number, rejected: string[]): Quote | null => {
+  if (!q) return null;
+  const age = candleAgeMin(q.source, ts);
+  if (age !== null && age <= MAX_PRICE_AGE_MIN) return q;
+  rejected.push(`${q.source}(${age}min)`);
+  return null;
+};
+
+/** Coinbase Exchange candles [time, low, high, open, close, volume]; close of the minute, else nearest within 10 min. */
 async function coinbase(product: string, minute: number): Promise<Quote | null> {
-  for (const span of [60, 900]) {
+  for (const span of [60, MAX_PRICE_AGE_MIN * 60]) {
     const start = minute - (span === 60 ? 0 : span), end = minute + span;
     const rows = (await getJson(`https://api.exchange.coinbase.com/products/${product}/candles?granularity=60&start=${start}&end=${end}`)) as number[][] | null;
     if (!Array.isArray(rows) || !rows.length) continue;
@@ -36,41 +69,62 @@ async function coinbase(product: string, minute: number): Promise<Quote | null> 
   return null;
 }
 
-/** Kraken OHLC [time, open, high, low, close, vwap, volume, count]; 1m only covers ~12 h, so older times use 60m then 1440m. */
+/** Kraken OHLC [time, open, high, low, close, vwap, volume, count]: the 1m candle of that minute only. Kraken's 1m
+ *  history covers ~12 h, so older times have no Kraken price (its 60m and daily candles are too coarse to use). */
 async function kraken(pair: string, minute: number): Promise<Quote | null> {
-  const age = Date.now() / 1000 - minute;
-  for (const interval of [1, 60, 1440]) {
-    if (interval === 1 && age > 11 * 3600) continue;
-    if (interval === 60 && age > 29 * 86400) continue;
-    const j = (await getJson(`https://api.kraken.com/0/public/OHLC?pair=${pair}&interval=${interval}&since=${minute - interval * 60}`)) as
-      { error: string[]; result?: Record<string, unknown> } | null;
-    const rows = j?.result ? (Object.values(j.result).find(Array.isArray) as (string | number)[][] | undefined) : undefined;
-    if (!rows?.length) continue;
-    const bucket = minute - (minute % (interval * 60));
-    const row = rows.find((r) => Number(r[0]) === bucket) ?? rows[0]!;
-    return { price: Number(row[4]), source: `kraken:${pair}:${interval}m@${row[0]}` };
-  }
-  return null;
+  if (Date.now() / 1000 - minute > 11 * 3600) return null;
+  const j = (await getJson(`https://api.kraken.com/0/public/OHLC?pair=${pair}&interval=1&since=${minute - 60}`)) as
+    { error: string[]; result?: Record<string, unknown> } | null;
+  const rows = j?.result ? (Object.values(j.result).find(Array.isArray) as (string | number)[][] | undefined) : undefined;
+  if (!rows?.length) return null;
+  // the candle of that minute, else the nearest one (which the 10-minute check then accepts or rejects)
+  const row = rows.reduce((x, y) => (Math.abs(Number(y[0]) - minute) < Math.abs(Number(x[0]) - minute) ? y : x));
+  return { price: Number(row[4]), source: `kraken:${pair}:1m@${row[0]}` };
 }
 
 export interface PriceRow { ts: number; solUsd: number | null; solGbp: number | null; usdcGbp: number | null; gbpUsd: number | null; source: string }
 
-export async function pricesAt(ts: number): Promise<PriceRow> {
+/** Prices at a minute. `until` (epoch ms): no call is started after it; what is left is recorded "not tried". */
+export async function pricesAt(ts: number, until = Infinity): Promise<PriceRow> {
+  deadline = until;
+  try { return await pricesAtMinute(ts); } finally { deadline = Infinity; }
+}
+
+async function pricesAtMinute(ts: number): Promise<PriceRow> {
   const minute = ts - (ts % 60);
   const sources: string[] = [];
-  const solUsd = await coinbase("SOL-USD", minute);
-  if (solUsd) sources.push(`SOL_USD=${solUsd.source}`);
+  const rej: Record<string, string[]> = { SOL_USD: [], SOL_GBP: [], USDC_GBP: [], GBPUSD: [] };
+  const down: Record<string, string[]> = { SOL_USD: [], SOL_GBP: [], USDC_GBP: [], GBPUSD: [] };
+  const late: Record<string, boolean> = {};
+  /** a source that cannot be reached is recorded, not thrown: the run goes on and the next run asks again */
+  const reach = async (key: string, what: string, f: () => Promise<Quote | null>): Promise<Quote | null> => {
+    try { return await f(); } catch (e) { if (e instanceof TimeLimit) { late[key] = true; return null; } down[key]!.push(`${what}:${(e as Error).message}`.replace(/[\s,()]+/g, "_")); return null; }
+  };
+  const note = (key: string, q: Quote | null, deps: string[]) => {
+    if (q) return sources.push(`${key}=${q.source}`);
+    const failed = deps.flatMap((k) => down[k]!);
+    sources.push(failed.length ? `${key}=none(unreachable:${failed.join(";")})`
+      : deps.some((k) => late[k]) ? `${key}=none(not_tried:time_limit)`
+      : `${key}=none(no_candle_within_${MAX_PRICE_AGE_MIN}_min${rej[key]!.length ? `;rejected:${rej[key]!.join(";")}` : ""})`);
+  };
+  const solUsd = fresh(await reach("SOL_USD", "coinbase_SOL-USD", () => coinbase("SOL-USD", minute)), minute, rej.SOL_USD!);
+  note("SOL_USD", solUsd, ["SOL_USD"]);
 
-  let gbpUsd: Quote | null = null;
-  const fx = async () => (gbpUsd ??= await kraken("GBPUSD", minute));
+  let fxTried = false, gbpUsd: Quote | null = null;
+  const fx = async () => {
+    if (!fxTried) { fxTried = true; gbpUsd = fresh(await reach("GBPUSD", "kraken_GBPUSD", () => kraken("GBPUSD", minute)), minute, rej.GBPUSD!); }
+    return gbpUsd as Quote | null;
+  };
 
-  let solGbp = (await coinbase("SOL-GBP", minute)) ?? (await kraken("SOLGBP", minute));
-  if (!solGbp && solUsd && (await fx())) solGbp = { price: solUsd.price / gbpUsd!.price, source: `derived:${solUsd.source}/${gbpUsd!.source}` };
-  if (solGbp) sources.push(`SOL_GBP=${solGbp.source}`);
+  let solGbp = fresh(await reach("SOL_GBP", "coinbase_SOL-GBP", () => coinbase("SOL-GBP", minute)), minute, rej.SOL_GBP!)
+    ?? fresh(await reach("SOL_GBP", "kraken_SOLGBP", () => kraken("SOLGBP", minute)), minute, rej.SOL_GBP!);
+  if (!solGbp && solUsd) { const f = await fx(); if (f) solGbp = { price: solUsd.price / f.price, source: `derived:${solUsd.source}/${f.source}` }; }
+  note("SOL_GBP", solGbp, ["SOL_GBP", "SOL_USD", "GBPUSD"]);
 
-  let usdcGbp = (await coinbase("USDC-GBP", minute)) ?? (await kraken("USDCGBP", minute));
-  if (!usdcGbp && (await fx())) usdcGbp = { price: 1 / gbpUsd!.price, source: `derived:1/${gbpUsd!.source}` };
-  if (usdcGbp) sources.push(`USDC_GBP=${usdcGbp.source}`);
+  let usdcGbp = fresh(await reach("USDC_GBP", "coinbase_USDC-GBP", () => coinbase("USDC-GBP", minute)), minute, rej.USDC_GBP!)
+    ?? fresh(await reach("USDC_GBP", "kraken_USDCGBP", () => kraken("USDCGBP", minute)), minute, rej.USDC_GBP!);
+  if (!usdcGbp) { const f = await fx(); if (f) usdcGbp = { price: 1 / f.price, source: `derived:1/${f.source}` }; }
+  note("USDC_GBP", usdcGbp, ["USDC_GBP", "GBPUSD"]);
 
   return {
     ts: minute,
@@ -80,4 +134,26 @@ export async function pricesAt(ts: number): Promise<PriceRow> {
     gbpUsd: (gbpUsd as Quote | null)?.price ?? null,
     source: sources.join(" "),
   };
+}
+
+const partOf = (p: PriceRow, key: string) => new RegExp(`(?:^|\\s)${key}=(\\S+)`).exec(p.source)?.[1];
+
+/** Whether a stored price row has SOL / USDC, or which kind of missing it is. */
+export function priceStatus(p: PriceRow, token: "SOL" | "USDC"): "ok" | "unreachable" | "no price" | "not tried" {
+  const part = partOf(p, token === "SOL" ? "SOL_GBP" : "USDC_GBP");
+  if (part?.startsWith("none(unreachable")) return "unreachable";
+  if (part?.startsWith("none(not_tried")) return "not tried";
+  return (token === "SOL" ? p.solGbp : p.usdcGbp) == null || !part || part.startsWith("none") ? "no price" : "ok";
+}
+
+/** The GBP price of SOL or USDC from a stored price row, only if its candle is within MAX_PRICE_AGE_MIN of `ts`
+ *  (the transaction time). The source names the candle; ageMin is how many minutes away it was. */
+export function quoteFor(p: PriceRow, token: "SOL" | "USDC", ts: number): { gbp: number; source: string; ageMin: number } | null {
+  const gbp = token === "SOL" ? p.solGbp : p.usdcGbp;
+  const key = token === "SOL" ? "SOL_GBP" : "USDC_GBP";
+  const src = partOf(p, key);
+  if (gbp == null || !src || src.startsWith("none")) return null;
+  const ageMin = candleAgeMin(src, ts);
+  if (ageMin === null || ageMin > MAX_PRICE_AGE_MIN) return null;
+  return { gbp: Number(gbp), source: src, ageMin };
 }
