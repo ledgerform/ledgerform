@@ -10,6 +10,7 @@ import { heldEvents, provisionalReason } from "./pool/held.js";
 import { priceLookup, readManual, readTxs } from "./pool/read.js";
 import { stockPerpsLabels } from "./ledger/config.js";
 import { INDIVIDUALS_NOTICE } from "./notice.js";
+import { readAccepted } from "./ledger/accepted.js";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 export const DB_FILE = path.join(ROOT, "data", "ledger.db");
@@ -35,21 +36,23 @@ export type PoolResult = ReturnType<typeof poolFrom>;
 
 /** Pools from ledger inputs (pure). `held` = events held while something is incomplete; `provisional` = why the totals
  *  are provisional, or null when nothing is incomplete. */
-export function poolFrom(txs: TxRow[], manual: ManualRow[], priceAt: PriceAt, opts: { stockPerps?: Set<string> } = {}) {
-  const { events, warnings, errors, holdings, stockPerps } = buildEvents(txs, manual, priceAt, opts);
+export function poolFrom(txs: TxRow[], manual: ManualRow[], priceAt: PriceAt, opts: { stockPerps?: Set<string>; accepted?: Map<string, string>; acceptedWarning?: string | null } = {}) {
+  const { events, warnings, errors, holdings, stockPerps, accepted } = buildEvents(txs, manual, priceAt, opts);
   const res = matchAll(events.flatMap((e) => e.acqs), events.flatMap((e) => e.disps));
   const check = poolVsHoldings(res.pools, holdings);
   for (const c of check) if (!c.ok) errors.push(`pool vs holdings: ${c.token} pooled ${c.pooled} vs held ${c.held} (diff ${c.diff} base units)`);
   const pnl = walletPnl(events, res.rows, stockPerps);
   const held = heldEvents(events);
-  return { events, rows: res.rows, pools: res.pools, warnings: [...warnings, ...res.warnings], errors, check, stockPerps, pnl, held,
+  return { events, rows: res.rows, pools: res.pools, warnings: [...(opts.acceptedWarning ? [opts.acceptedWarning] : []), ...warnings, ...res.warnings], errors, check, stockPerps, pnl, held, accepted,
     provisional: provisionalReason(events, held) };
 }
 
 export function runPool(db: DatabaseSync) {
   let stock = new Set<string>();
   try { stock = stockPerpsLabels(); } catch { /* no config (e.g. tests): no stock-perp wallets */ }
-  return poolFrom(readTxs(db), readManual(db), priceLookup(db), { stockPerps: stock });
+  // the accepted list never stops the run: no file is an empty list; a bad one is empty, with a warning
+  const a = readAccepted();
+  return poolFrom(readTxs(db), readManual(db), priceLookup(db), { stockPerps: stock, accepted: a.accepted, acceptedWarning: a.warning });
 }
 
 /** Wallet labels and tokens whose figures depend on a held event (their totals are provisional). */

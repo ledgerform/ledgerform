@@ -6,6 +6,7 @@
 //   node dist/ledger.js --add-manual f  upsert manual entries (JSON array) and exit
 import fs from "node:fs";
 import path from "node:path";
+import { acceptable, acceptedNote, readAccepted, splitUnknowns } from "./ledger/accepted.js";
 import { classify, type Context } from "./ledger/classify.js";
 import { INDIVIDUALS_NOTICE } from "./notice.js";
 import { DATA_DIR, DB_FILE, loadCounterparties, loadWallets, MINTS, NATIVE_SOL, ownWallets, USDC_MINT, WSOL_MINT } from "./ledger/config.js";
@@ -140,9 +141,17 @@ function summary(newTxs: { sig: string; wallet: string }[], rec: RecRow[], val: 
   const byType = new Map<string, Record<string, number>>();
   for (const t of types) (byType.get(t.type) ?? byType.set(t.type, {}).get(t.type)!)[t.label] = t.n;
   const perWallet = ledger.db.prepare(`SELECT w.label, COUNT(*) n FROM transactions t JOIN wallets w ON w.address = t.wallet GROUP BY w.label`).all() as { label: string; n: number }[];
-  const unknowns = ledger.db.prepare(`SELECT c.signature, w.label, c.rule, c.notes, t.block_time FROM classifications c
-    JOIN wallets w ON w.address = c.wallet JOIN transactions t USING (signature, wallet) WHERE c.type = 'unknown' ORDER BY t.slot`).all() as
-    { signature: string; label: string; rule: string; notes: string; block_time: number }[];
+  const allUnknowns = ledger.db.prepare(`SELECT c.signature, w.label, c.rule, c.notes, t.block_time,
+      (SELECT COUNT(*) FROM movements m WHERE m.signature = c.signature AND m.wallet = c.wallet) AS legs, (t.fee_payer = t.wallet) AS paid,
+      (w.parent IS NOT NULL) AS escrow
+    FROM classifications c JOIN wallets w ON w.address = c.wallet JOIN transactions t USING (signature, wallet) WHERE c.type = 'unknown' ORDER BY t.slot`).all() as
+    { signature: string; label: string; rule: string; notes: string; block_time: number; legs: number; paid: number; escrow: number }[];
+  // accepted (config/accepted.json): shown as accepted, not open; only a transaction that moved nothing (no movement,
+  // no fee paid by the wallet, not an escrow transaction, as in the pool) can be accepted, an entry for anything else
+  // is ignored and flagged. A missing or bad list never stops the run: it is empty, with a warning line.
+  const acc = readAccepted();
+  const split = splitUnknowns(allUnknowns, acc.accepted, acceptable);
+  const unknowns = split.open;
   const newSet = new Set(newTxs.map((t) => `${t.sig}|${t.wallet}`));
   const newUnknowns = unknowns.filter((u) => newSet.has(`${u.signature}|${Object.keys(own).find((a) => own[a] === u.label)}`));
   const manual = ledger.db.prepare("SELECT owner, kind, asset, amount, cost_gbp, location, ts FROM manual_entries ORDER BY ts").all() as
@@ -157,7 +166,9 @@ function summary(newTxs: { sig: string; wallet: string }[], rec: RecRow[], val: 
     "",
     `- New transactions this run: **${newTxs.length}**. Stored (per wallet): ${labels.map((l) => `${l} ${perWallet.find((p) => p.label === l)?.n ?? 0}`).join(", ")} (total ${total}).`,
     `- Reconciliation to chain: **${recPass ? "PASS" : "FAIL"}** (${rec.filter((r) => r.pass).length}/${rec.length} wallet/mint balances agree exactly).`,
-    `- Unknowns open: **${unknowns.length}** (${newUnknowns.length} new this run).`,
+    `- Unknowns open: **${unknowns.length}** (${newUnknowns.length} new this run${split.accepted.length ? `; ${split.accepted.length} accepted, moved nothing` : ""}).`,
+    ...(acc.warning ? [acceptedNote(acc.warning)] : []),
+    ...(split.ignored.length ? [`- **Accepted list entries ignored (they moved something): ${split.ignored.map((u) => `\`${u.signature.slice(0, 12)}…\``).join(", ")}**`] : []),
     `- GBP valuation: ${val.valued} movement(s) valued this run. ${valuationLine(val)}`,
     `- Exchange deposits not yet linked to a purchase lot: **${unlinked}**.`,
     "",
@@ -177,6 +188,7 @@ function summary(newTxs: { sig: string; wallet: string }[], rec: RecRow[], val: 
     "## Unknowns (need review)",
     "",
     ...(unknowns.length ? unknowns.map((u) => `- ${new Date(u.block_time * 1000).toISOString().slice(0, 16)} ${u.label} \`${u.signature.slice(0, 12)}…\`: ${u.rule}${u.notes ? ` (${u.notes})` : ""}`) : ["- none"]),
+    ...(split.accepted.length ? ["", "Accepted (config/accepted.json; moved nothing):", ...split.accepted.map((u) => `- ${new Date(u.block_time * 1000).toISOString().slice(0, 16)} ${u.label} \`${u.signature.slice(0, 12)}…\``)] : []),
     "",
     "## Manual entries",
     "",
@@ -190,7 +202,8 @@ function summary(newTxs: { sig: string; wallet: string }[], rec: RecRow[], val: 
     `SOL ledger ${now.toISOString().slice(0, 16).replace("T", " ")} UTC: ${newTxs.length} new tx, ${total} stored.`,
     recLine(rec, sym),
     `Types: ${counts}.`,
-    `Unknowns: ${unknowns.length}${newUnknowns.length ? ` (${newUnknowns.length} new)` : ""}. Unlinked exchange deposits: ${unlinked}.`,
+    `Unknowns: ${unknowns.length}${newUnknowns.length ? ` (${newUnknowns.length} new)` : ""}${split.accepted.length ? `, ${split.accepted.length} accepted` : ""}. Unlinked exchange deposits: ${unlinked}.`,
+    ...(acc.warning ? [`Accepted list problem: ${acc.warning}.`] : []),
     valuationLine(val),
   ].join("\n");
   return { md, short, recPass };

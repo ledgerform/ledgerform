@@ -1,0 +1,4 @@
+{
+  "_comment": "Copy to config/accepted.json to accept unknown transactions you have checked and that moved nothing (e.g. spam), by full signature: { \"signature\": \"<full signature>\", \"why\": \"<reason>\" }. Empty by default.",
+  "accepted": []
+}

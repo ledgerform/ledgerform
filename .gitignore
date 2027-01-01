@@ -8,3 +8,4 @@ config/manual-entries.json
 .env*
 *.log
 .DS_Store
+config/accepted.json

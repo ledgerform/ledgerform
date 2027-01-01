@@ -58,11 +58,14 @@ export interface BuildResult {
   holdings: Map<Token, number>;           // independent count of everything owned (wallets + custodial + escrow/collateral)
   /** Stock-perp settlements (non-crypto derivatives): reported, not treated as crypto gains. */
   stockPerps: StockPerp[];
+  /** Unknown transactions on the accepted list that moved nothing: listed as accepted, not warnings. */
+  accepted: string[];
 }
 export interface StockPerp { eventId: string; date: string; wallet: string; signature: string; postedGbp: number; receivedGbp: number; pnlGbp: number; note: string }
 export const STOCK_PERP_FLAG = "non-crypto derivative: separate treatment, adviser to confirm";
 
-export function buildEvents(txs: TxRow[], manual: ManualRow[], priceAt: PriceAt, opts: { stockPerps?: Set<string> } = {}): BuildResult {
+export function buildEvents(txs: TxRow[], manual: ManualRow[], priceAt: PriceAt, opts: { stockPerps?: Set<string>; accepted?: Map<string, string> } = {}): BuildResult {
+  const accepted: string[] = [];
   const warnings: string[] = [], errors: string[] = [];
   const stockPerps: StockPerp[] = [];
   const events: Event[] = [];
@@ -111,19 +114,37 @@ export function buildEvents(txs: TxRow[], manual: ManualRow[], priceAt: PriceAt,
       // a manual swap is two entries (swap_out = disposal with proceeds, swap_in = acquisition at cost) sharing a reference:
       // they form ONE event, so the journal shows the trade (Dr token in, Cr token out, gain/loss) rather than a funding line
       const swapKey = (m.kind === "swap_out" || m.kind === "swap_in") && m.reference ? `S-${m.reference}` : null;
-      if ((m.kind === "swap_out" || m.kind === "swap_in") && !swapKey) { errors.push(`manual ${m.id}: ${m.kind} without a reference linking its other leg`); continue; }
+      /** An entry that cannot be booked is HELD (an ERROR; it and later events in its coin wait), not skipped: the coin
+       *  still moved. A manual swap is one event, so both its legs are held together. */
+      const holdManual = (reason: string) => {
+        const id = swapKey ?? `M-${m.id}`, e0 = events.find((e) => e.id === id);
+        const hev: Event = e0 ?? { id, ts: m.ts, date: ukDate(m.ts), wallet: "CUSTODIAL", kind: swapKey ? "manual_swap" : `manual_${m.kind}`, note: "", priceSource: "", acqs: [], disps: [] };
+        const tokens = new Set<string>([...(hev.incomplete?.tokens ?? []), ...hev.acqs.map((a) => a.token), ...hev.disps.map((d) => d.token), t]);
+        hev.acqs = []; hev.disps = [];
+        hev.incomplete = { reason: hev.incomplete ? `${hev.incomplete.reason}; ${reason}` : reason, tokens: [...tokens] };
+        hev.note = `incomplete: needs review - ${hev.incomplete.reason}; no gain or loss booked`;
+        bump(custodial, t, raw);
+        if (!e0) events.push(hev);
+        errors.push(`manual ${m.id}: ${m.kind} incomplete: needs review - ${reason}; no gain or loss booked`);
+      };
+      if ((m.kind === "swap_out" || m.kind === "swap_in") && !swapKey) { holdManual(`${m.kind} without a reference linking its other leg`); continue; }
       const existing = swapKey ? events.find((e) => e.id === swapKey) : undefined;
+      if (existing?.incomplete) {           // the other leg of a held manual swap: held with it
+        existing.incomplete.tokens = [...new Set([...existing.incomplete.tokens, t])];
+        bump(custodial, t, raw);
+        continue;
+      }
       const ev: Event = existing ?? { id: swapKey ?? `M-${m.id}`, ts: m.ts, date: ukDate(m.ts), wallet: "CUSTODIAL", kind: swapKey ? "manual_swap" : `manual_${m.kind}`,
         note: `${m.location}`, priceSource: "recorded cost", acqs: [], disps: [] };
       if (m.kind === "swap_in" && raw > 0) {
-        if (m.costGbp === null) { errors.push(`manual ${m.id}: swap_in without cost`); continue; }
+        if (m.costGbp === null) { holdManual("swap_in without cost"); continue; }
         ev.acqs.push({ id: `${ev.id}:a${ev.acqs.length}`, eventId: ev.id, token: t, ts: m.ts, date: ukDate(m.ts), qty: raw, cost: m.costGbp });
         bump(custodial, t, raw);
         if (!existing) events.push(ev);
         continue;
       }
       if (m.kind === "swap_out" && raw < 0) {
-        if (m.considerationGbp == null) { errors.push(`manual ${m.id}: swap_out without proceeds (consideration_gbp)`); continue; }
+        if (m.considerationGbp == null) { holdManual("swap_out without proceeds (consideration_gbp)"); continue; }
         ev.disps.push({ id: `${ev.id}:d${ev.disps.length}`, eventId: ev.id, token: t, ts: m.ts, date: ukDate(m.ts), qty: -raw, proceeds: m.considerationGbp });
         bump(custodial, t, raw);
         ev.note = `cross-asset swap: ${m.location}`;
@@ -136,7 +157,7 @@ export function buildEvents(txs: TxRow[], manual: ManualRow[], priceAt: PriceAt,
         bump(custodial, t, raw);
       } else if (raw < 0 && m.kind === "disposal") {
         // a disposal recorded with its GBP proceeds (e.g. a cross-chain swap out of POL, or a fee paid in POL)
-        if (m.considerationGbp == null) { errors.push(`manual ${m.id}: disposal without proceeds (consideration_gbp)`); continue; }
+        if (m.considerationGbp == null) { holdManual("disposal without proceeds (consideration_gbp)"); continue; }
         ev.disps.push({ id: `${ev.id}:d`, eventId: ev.id, token: t, ts: m.ts, date: ev.date, qty: -raw, proceeds: m.considerationGbp });
         ev.kind = "manual_disposal";
         ev.priceSource = "recorded proceeds";
@@ -171,7 +192,7 @@ export function buildEvents(txs: TxRow[], manual: ManualRow[], priceAt: PriceAt,
     const delta = new Map<Token, number>();
     for (const l of tx.legs) {
       const t = tokenOf(l.symbol);
-      if (!t) { if (l.deltaRaw !== 0n) errors.push(`${tx.signature.slice(0, 8)} ${tx.label}: token ${l.symbol} moved but is not pooled`); continue; }
+      if (!t) continue;                     // a coin we do not pool: held or listed below (never only printed)
       delta.set(t, (delta.get(t) ?? 0) + Number(l.deltaRaw));
       bump(walletNet, t, Number(l.deltaRaw));
     }
@@ -193,8 +214,13 @@ export function buildEvents(txs: TxRow[], manual: ManualRow[], priceAt: PriceAt,
       ev.note = `incomplete: needs review - ${reason}; no gain or loss booked`;
       errors.push(`${tx.signature.slice(0, 8)} ${tx.label}: ${tx.type} incomplete: needs review - ${reason}; no gain or loss booked`);
     };
+    /** A pooled coin (SOL, USDC, POL) moved, apart from the network fee. */
+    const pooledMoved = () => [...delta].some(([, r]) => r !== 0);
+    // a perps transaction that moves a coin we do not pool is always held: what it did to a position is unknown
+    const isPerps = tx.type.startsWith("perps_");
+    // a coin we do not pool blocks the valuation only when a pooled coin moved too (or in perps); on its own it is listed (below)
     const priceProblem = (missing: string[]) =>
-      unpooled.length ? `${unpooled.join(", ")} moved but is not pooled`
+      unpooled.length && (pooledMoved() || isPerps) ? `${unpooled.join(", ")} moved but is not pooled`
         : missing.length ? `no GBP price within 10 minutes for ${[...new Set(missing)].join(", ")}` : null;
 
     const received = (missing: string[]): { t: Token; raw: number; gbp: number }[] => {
@@ -234,7 +260,8 @@ export function buildEvents(txs: TxRow[], manual: ManualRow[], priceAt: PriceAt,
       unpooled.push(...outUnpooled.filter((u) => !unpooled.includes(u)));
       const problem = priceProblem(missing);
       if (problem) { markIncomplete(problem, [...recv.keys()]); events.push(ev); continue; }
-      if (!given.length || !rec.length) errors.push(`${tx.signature.slice(0, 8)} ${tx.label}: escrow fill without both an input and an output`);
+      // one side missing would book a one-sided journal (a false gain or loss): held instead
+      if (!given.length || !rec.length) { markIncomplete("escrow fill without both an input and an output", [...recv.keys()]); events.push(ev); continue; }
       const totalRec = rec.reduce((s2, r) => s2 + r.gbp, 0), totalMv = given.reduce((s2, g) => s2 + g.mv, 0) || 1;
       given.forEach((g, k) => ev.disps.push({ id: `${ev.id}:d${k}`, eventId: ev.id, token: g.t, ts: tx.blockTime, date: ev.date, qty: g.raw, proceeds: totalRec * (g.mv / totalMv) }));
       addAcqs(rec);
@@ -281,7 +308,8 @@ export function buildEvents(txs: TxRow[], manual: ManualRow[], priceAt: PriceAt,
       }
       case "sponsor_loan": case "sponsor_repay": {
         // nothing pooled here: the loan nets to zero, and the fee and rent are booked on the linked swap
-        if (!linked(tx, tx.link?.swap, "swap")?.link) errors.push(`${tx.signature.slice(0, 8)} ${tx.label}: ${tx.type} whose linked sponsored swap is not in the ledger`);
+        // without its swap, the fee and rent cannot be booked anywhere: held in SOL
+        if (!linked(tx, tx.link?.swap, "swap")?.link) { markIncomplete(`${tx.type} whose linked sponsored swap is not in the ledger`, ["SOL"]); break; }
         ev.note = tx.type === "sponsor_loan" ? "sponsor loan of SOL for a swap (not income, not a disposal)"
           : "sponsor loan repaid (not a disposal; the fee and any rent returned are on the swap)";
         break;
@@ -419,12 +447,31 @@ export function buildEvents(txs: TxRow[], manual: ManualRow[], priceAt: PriceAt,
         ev.note = "dca_withdraw (own-account transfer, not a disposal)";
         break;
       }
-      case "unknown":
-        if (tx.escrowOf) errors.push(`${tx.signature.slice(0, 8)} ${tx.label}: unrecognised escrow transaction (not a fill, funding or withdrawal)`);
-        else warnings.push(`${tx.signature.slice(0, 8)} ${tx.label}: unknown transaction, not pooled`);
+      case "unknown": {
+        // an unrecognised transaction that moved a pooled coin (SOL, USDC or POL, apart from the network fee) is an ERROR
+        // and held; one that moved only coins we do not pool, or nothing (spam), is a warning: listed, never silent
+        const moved = [...delta].filter(([, r]) => r !== 0);
+        // on the accepted list (by full signature): only when it moved nothing at all (no coin, pooled or not, no fee
+        // paid by the wallet); otherwise the entry is ignored, flagged, and the transaction is handled as before
+        const why = opts.accepted?.get(tx.signature);
+        if (why !== undefined && !moved.length && !unpooled.length && !fee && !tx.escrowOf) {
+          accepted.push(`${tx.signature.slice(0, 8)} ${tx.label}: ${why} (unknown transaction, moved nothing; on the accepted list)`);
+          break;
+        }
+        if (why !== undefined) warnings.push(`${tx.signature.slice(0, 8)} ${tx.label}: accepted list entry ignored: it moved something (only a transaction that moved nothing can be accepted)`);
+        if (tx.escrowOf) { markIncomplete("unrecognised escrow transaction (not a fill, funding or withdrawal)"); break; }
+        if (moved.length) { markIncomplete(`unrecognised transaction moved ${moved.map(([t, r]) => `${units(t, Math.abs(r))} ${t} ${r < 0 ? "out" : "in"}`).join(", ")}`); break; }
+        warnings.push(`${tx.signature.slice(0, 8)} ${tx.label}: unknown transaction, ${unpooled.length ? `only ${unpooled.join(", ")} moved (not pooled: spam or an airdrop?)` : "nothing moved"}; not pooled`);
         break;
+      }
       default:
         ev.note = `${tx.type} (not a disposal)`;
+    }
+    // a coin we do not pool, in any other transaction: held when a pooled coin moved with it (that movement cannot be
+    // valued as a whole); moving on its own it is listed as a warning (spam, airdrops), never silent, never blocking
+    if (unpooled.length && !ev.incomplete && tx.type !== "unknown") {
+      if (pooledMoved() || isPerps) markIncomplete(`${unpooled.join(", ")} moved but is not pooled`);
+      else warnings.push(`${tx.signature.slice(0, 8)} ${tx.label}: ${unpooled.join(", ")} moved but is not pooled (no pooled coin moved: listed, not an error)`);
     }
     // a network fee that cannot be valued makes the event incomplete, whatever its type (swaps etc. did so above)
     if (fee && !solP && !ev.incomplete) markIncomplete("no GBP price within 10 minutes for SOL (network fee)");
@@ -439,5 +486,5 @@ export function buildEvents(txs: TxRow[], manual: ManualRow[], priceAt: PriceAt,
     if (t === "SOL") for (const r of requests.values()) h += r;
     holdings.set(t, h);
   }
-  return { events, warnings, errors, holdings, stockPerps };
+  return { events, warnings, errors, holdings, stockPerps, accepted };
 }

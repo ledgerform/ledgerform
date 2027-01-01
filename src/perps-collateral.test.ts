@@ -89,7 +89,8 @@ test("collateral withdrawal returns the token; withdrawing more than posted is a
 
 test("a token the engine does not pool is an error, not silently ignored", () => {
   const b = buildEvents([tx({ signature: "FakeJup11111111", type: "swap", legs: [{ symbol: "JUP", deltaRaw: 1_000_000n, gbp: 1 }, { symbol: "USDC", deltaRaw: -1_000_000n, gbp: -0.78 }] })], [lot], price);
-  assert.ok(b.errors.some((e) => /token JUP moved but is not pooled/.test(e)));
+  // the ERROR is the held event's own (the swap is held, not only reported)
+  assert.ok(b.errors.some((e) => /swap incomplete: needs review - JUP moved but is not pooled/.test(e)), b.errors.join(" | "));
 });
 
 test("pool-vs-holdings check flags a mismatch beyond dust and passes within dust", () => {
